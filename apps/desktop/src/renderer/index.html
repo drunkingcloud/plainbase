@@ -10,14 +10,20 @@
   <div class="sources-top">
     <header>
       <h1>Plainbase</h1>
+      <div class="notebook-bar">
+        <select id="notebook-select" title="切换笔记本"></select>
+        <button type="button" id="new-notebook" class="mini-btn" title="新建笔记本">+ 新建</button>
+        <button type="button" id="manage-notebook" class="mini-btn" title="重命名或删除当前笔记本">管理</button>
+      </div>
       <div class="action-grid">
-        <button id="pick-notebook">选择目录</button>
+        <button id="import-files">+ 导入文件</button>
         <button id="rescan">重新扫描</button>
         <button id="gen-insights">生成摘要与问题</button>
         <button id="gen-sections" title="为长文档生成章节/虚拟节导览摘要，增强多步翻书宏观把握">生成章节导览</button>
       </div>
     </header>
     <p id="notebook-path" class="muted path-line" title="尚未选择目录">尚未选择目录</p>
+    <div id="drop-hint" class="drop-hint">拖拽 .txt / .md 文件或文件夹到此处导入</div>
     <p id="scan-status" class="muted"></p>
     <div class="source-toolbar">
       <h2>来源（勾选参与回答）</h2>
@@ -40,6 +46,7 @@
       <select id="history-select" title="切换历史对话">
         <option value="">历史对话</option>
       </select>
+      <button type="button" id="delete-chat" class="mini-btn danger-btn" title="删除当前对话" disabled>删除</button>
       <button type="button" id="new-chat">新建对话</button>
     </div>
   </header>
@@ -81,6 +88,46 @@
     <menu>
       <button value="cancel" formnovalidate>取消</button>
       <button id="save-settings" value="save">保存</button>
+    </menu>
+  </form>
+</dialog>
+
+<dialog id="new-notebook-dialog">
+  <form method="dialog" id="new-notebook-form">
+    <h2>新建笔记本</h2>
+    <label>笔记本名称<input name="name" placeholder="例如：存在与时间、长篇小说、读书笔记"></label>
+    <label class="check"><input name="mode" type="radio" value="managed" checked> 自由笔记本（推荐：支持直接导入/拖拽 .txt/.md 文件）</label>
+    <label class="check"><input name="mode" type="radio" value="folder"> 关联已有本地文件夹（下一步选择目录）</label>
+    <menu>
+      <button value="cancel" formnovalidate>取消</button>
+      <button id="create-notebook-submit" value="create">创建</button>
+    </menu>
+  </form>
+</dialog>
+
+<dialog id="manage-notebook-dialog">
+  <form method="dialog" id="manage-notebook-form">
+    <h2>管理当前笔记本</h2>
+    <label>重命名<input name="name"></label>
+    <label class="check" id="delete-managed-row" hidden><input name="removeManagedFiles" type="checkbox" checked> 同时删除托管目录中已导入的文件副本</label>
+    <p id="manage-notebook-note" class="muted"></p>
+    <menu>
+      <button type="button" id="delete-notebook-btn" class="danger-btn">删除笔记本</button>
+      <button value="cancel" formnovalidate>取消</button>
+      <button id="rename-notebook-submit" value="save">保存名称</button>
+    </menu>
+  </form>
+</dialog>
+
+<dialog id="sections-dialog">
+  <form method="dialog" id="sections-form">
+    <h2>章节导览</h2>
+    <p id="sections-dialog-status" class="muted">模型翻书时会优先读取此导览定位章节；可直接编辑摘要后保存。</p>
+    <div id="sections-list" class="sections-scroll"></div>
+    <menu>
+      <button type="button" id="regenerate-sections-btn">重新生成全部</button>
+      <button value="cancel" formnovalidate>关闭</button>
+      <button type="button" id="save-sections-btn">保存修改</button>
     </menu>
   </form>
 </dialog>

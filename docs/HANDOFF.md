@@ -31,6 +31,8 @@ Windows 本地极简 RAG 知识库（仅 txt/md），全栈 TypeScript + Electro
 - 桌面端设置页优化（2026-12-30）：按需重扫（只改 `chatModel` / `rerankModel` / `fullReadMaxTokens` / `autoCheckUpdates` 不再触发扫描）；新增「测试连接」按钮并行探测 embedding / rerank / chat（15s 超时、仅发 `"ping"`/`"hi"`、不暴露 Key）。
 - 泛用长文本阅读与多步翻书模式（Step 1，2026-12-30）：`retrieval.ts` 新增单文件位置分桶均衡（Order-Bucket）与 `hybridSearchDetailed()` 分布提示；`tools.ts` 新增无标题长文件虚拟导航锚点并将 `read_source` 半径上限放宽至 5；新增 `packages/core/src/agent.ts`（`runAgenticChat`，最多 4 轮、24,000 字符预算、实时注册 `CitationRegistry`、不支持 `tools` 自动降级为单轮混合检索）；桌面端接入 `chat:step` 实时进度与可折叠「翻书轨迹」UI，已真机 `DeepSeek-V3.2` 验证跑通。
 - 泛用章节导览索引与术语/译名/别名表（Step 2，2026-12-30）：`db.ts` 新增 `section_summaries` 表（变更自动失效）与 `notebooks.aliases_json`；新增 `packages/core/src/sections.ts`（按标题或虚拟节生成泛用章节导览）；`get_outline` 优先展示章节导览、`retrieval.ts` 自动展开术语/译名/别名、`agent.ts` 加强同段转折/自我纠正阅读提示；桌面端新增「生成章节导览」按钮与设置页术语/别名表输入框。5 套离线测试与语法检查全过；桌面端真机实测待验收。
+- 多笔记本工作台、拖拽导入与删除对话（2026-12-30）：`db.ts` 补齐 `getNotebook`/`renameNotebook`/`deleteFile`/`deleteNotebook`（含 FTS5 级联清理）；桌面端新增多笔记本切换/新建（自由笔记本托管目录或关联外部文件夹）/重命名/删除、「+ 导入文件」与左栏拖拽 `.txt`/`.md` 文件或文件夹导入（`webUtils.getPathForFile`）、单篇来源移除按钮、历史对话删除按钮。5 套测试全过；真机 UI 交互待验收。
+- 穷举研究协议与可编辑章节导览（2026-12-30）：新增内部 `grep_text` 全书多词精确扫描（置于首位、不走 Top-8 截断、按词统计命中行数）与 `read_source` 批量 `chunk_ids` 精读（单次最多 12 片），翻书轮数上限提至 6 轮并加入泛用证据分级/防重协议（外部 MCP 仍严格 4 工具）；`sections.ts` 支持自动识别纯文本中英文章节行并以 6 点采样 6,000 字生成 3–5 句高密度要点；桌面端「生成章节导览」完成后自动变为「查看章节导览（N）」，支持弹窗查看、逐节手工修改保存及强制重新生成。5 套测试全过。
 - `v0.1.0` GitHub Actions Windows 打包已成功（Run `#52747747885`，已上传 NSIS / Portable / `latest.yml`，当前为 Draft 草稿状态待 Publish）。
 - 尚未做：30 题正式评测、Windows 真机验证、在 Windows 上跑 npm run dist:win 出 NSIS/portable 并验证凭据管理器真机读写（Linux VM 交叉构建已实测失败：缺 wine 且只装了 linux 版 keyring .node，Windows 上 npm install 会装 win32 版，故必须在 Windows 构建）。pnpm 未在 VM 安装（desktop 用 npm）。
 

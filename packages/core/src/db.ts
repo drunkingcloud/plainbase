@@ -213,6 +213,71 @@ export class KnowledgeBase {
     return Number(info.changes) > 0;
   }
 
+  getNotebook(notebookId: string): {
+    id: string; name: string; rootPath: string; cloudIndexingConsent: boolean;
+  } | null {
+    const row = this.db.prepare(
+      "SELECT id, name, root_path, cloud_indexing_consent FROM notebooks WHERE id = ?",
+    ).get(notebookId) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      id: String(row.id),
+      name: String(row.name),
+      rootPath: String(row.root_path),
+      cloudIndexingConsent: Number(row.cloud_indexing_consent) === 1,
+    };
+  }
+
+  renameNotebook(notebookId: string, newName: string): string {
+    const trimmed = String(newName ?? "").trim();
+    if (!trimmed) throw new Error("笔记本名称不能为空。");
+    const exists = this.db.prepare("SELECT id FROM notebooks WHERE id = ?").get(notebookId) as { id: string } | undefined;
+    if (!exists) throw new Error("目标笔记本不存在。");
+    const dup = this.db.prepare("SELECT id FROM notebooks WHERE name = ? AND id != ?").get(trimmed, notebookId) as { id: string } | undefined;
+    if (dup) throw new Error(`已存在同名笔记本「${trimmed}」。`);
+    this.db.prepare("UPDATE notebooks SET name = ? WHERE id = ?").run(trimmed, notebookId);
+    return trimmed;
+  }
+
+  deleteFile(notebookId: string, fileId: number): { relPath: string } | null {
+    const row = this.db.prepare(
+      "SELECT id, rel_path FROM files WHERE id = ? AND notebook_id = ?",
+    ).get(fileId, notebookId) as { id: number; rel_path: string } | undefined;
+    if (!row) return null;
+    this.db.exec("BEGIN");
+    try {
+      const oldChunks = this.db.prepare("SELECT id FROM chunks WHERE file_id = ?").all(fileId) as { id: number }[];
+      for (const { id } of oldChunks) this.db.prepare("DELETE FROM chunks_fts WHERE rowid = ?").run(id);
+      this.db.prepare("DELETE FROM files WHERE id = ?").run(fileId);
+      this.db.exec("COMMIT");
+      return { relPath: String(row.rel_path) };
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+
+  deleteNotebook(notebookId: string): { rootPath: string } | null {
+    const row = this.db.prepare("SELECT id, root_path FROM notebooks WHERE id = ?").get(notebookId) as
+      { id: string; root_path: string } | undefined;
+    if (!row) return null;
+    this.db.exec("BEGIN");
+    try {
+      const oldChunks = this.db.prepare(
+        "SELECT c.id FROM chunks c JOIN files f ON f.id = c.file_id WHERE f.notebook_id = ?",
+      ).all(notebookId) as { id: number }[];
+      for (const { id } of oldChunks) this.db.prepare("DELETE FROM chunks_fts WHERE rowid = ?").run(id);
+      this.db.prepare("DELETE FROM conversations WHERE notebook_id = ?").run(notebookId);
+      this.db.prepare("DELETE FROM files WHERE notebook_id = ?").run(notebookId);
+      this.db.prepare("DELETE FROM notebooks WHERE id = ?").run(notebookId);
+      this.db.exec("COMMIT");
+      return { rootPath: String(row.root_path) };
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+
   setCloudIndexingConsent(notebookId: string, consent: boolean): void {
     this.db.prepare("UPDATE notebooks SET cloud_indexing_consent = ? WHERE id = ?").run(consent ? 1 : 0, notebookId);
   }
@@ -386,6 +451,104 @@ export class KnowledgeBase {
       chunkCount: Number(r.chunk_count),
       summary: String(r.summary),
     }));
+  }
+
+  updateSectionSummary(scope: Scope, fileId: number, sectionIndex: number, summary: string): boolean {
+    if (!this.scopeFileIds(scope).includes(fileId)) return false;
+    const text = String(summary ?? "").replace(/\s+/g, " ").trim();
+    const info = this.db.prepare(
+      "UPDATE section_summaries SET summary = ?, updated_at = ? WHERE file_id = ? AND section_index = ?",
+    ).run(text || "(无摘要)", Date.now(), fileId, sectionIndex);
+    return Number(info.changes) > 0;
+  }
+
+  // 全书多词精确字面扫描（受 scope 严格约束，不走 Top-K 截断）：
+  // 统计每个词在全书的命中行数，并返回按文件与行号排序的紧凑命中摘要列表。
+  grepChunks(
+    scope: Scope,
+    terms: string[],
+    limit = 40,
+  ): {
+    termCounts: Record<string, number>;
+    totalMatchedChunks: number;
+    hits: {
+      chunkId: number;
+      file: string;
+      heading: string;
+      startLine: number;
+      endLine: number;
+      matchedTerms: string[];
+      preview: string;
+    }[];
+  } {
+    const cleanTerms = [...new Set((terms ?? []).map((t) => String(t ?? "").trim()).filter(Boolean))].slice(0, 12);
+    const termCounts: Record<string, number> = Object.fromEntries(cleanTerms.map((t) => [t, 0]));
+    if (!cleanTerms.length) return { termCounts, totalMatchedChunks: 0, hits: [] };
+    const fileIds = this.scopeFileIds(scope);
+    if (!fileIds.length) return { termCounts, totalMatchedChunks: 0, hits: [] };
+
+    const lowerTerms = cleanTerms.map((t) => t.toLowerCase());
+    const cap = Math.min(Math.max(Number(limit) || 40, 1), 80);
+    const placeholders = fileIds.map(() => "?").join(",");
+    const rows = this.db.prepare(
+      `SELECT c.id, c.heading, c.start_line, c.end_line, c.text, f.rel_path
+       FROM chunks c JOIN files f ON f.id = c.file_id
+       WHERE c.file_id IN (${placeholders})
+       ORDER BY f.rel_path, c.seq`,
+    ).all(...fileIds) as Record<string, unknown>[];
+
+    let totalMatchedChunks = 0;
+    const hits: {
+      chunkId: number;
+      file: string;
+      heading: string;
+      startLine: number;
+      endLine: number;
+      matchedTerms: string[];
+      preview: string;
+    }[] = [];
+
+    for (const r of rows) {
+      const text = String(r.text ?? "");
+      const low = text.toLowerCase();
+      const matchedTerms: string[] = [];
+      for (let i = 0; i < cleanTerms.length; i++) {
+        if (low.includes(lowerTerms[i])) matchedTerms.push(cleanTerms[i]);
+      }
+      if (!matchedTerms.length) continue;
+      totalMatchedChunks += 1;
+
+      const lines = text.split("\n");
+      const previews: string[] = [];
+      for (const rawLine of lines) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        const lineLow = line.toLowerCase();
+        let lineHit = false;
+        for (let i = 0; i < cleanTerms.length; i++) {
+          if (lineLow.includes(lowerTerms[i])) {
+            termCounts[cleanTerms[i]] += 1;
+            lineHit = true;
+          }
+        }
+        if (lineHit && previews.length < 2) {
+          previews.push(line.length > 110 ? `${line.slice(0, 110)}…` : line);
+        }
+      }
+
+      if (hits.length < cap) {
+        hits.push({
+          chunkId: Number(r.id),
+          file: String(r.rel_path),
+          heading: String(r.heading ?? ""),
+          startLine: Number(r.start_line),
+          endLine: Number(r.end_line),
+          matchedTerms,
+          preview: previews.join(" / "),
+        });
+      }
+    }
+    return { termCounts, totalMatchedChunks, hits };
   }
 
   getNotebookAliases(notebookId: string): string[][] {

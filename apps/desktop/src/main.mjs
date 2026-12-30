@@ -2,9 +2,12 @@
 // API Key 优先存系统凭据管理器（@napi-rs/keyring），不可用时回退 safeStorage 加密落盘。
 import { app, BrowserWindow, dialog, ipcMain, Menu, safeStorage, shell } from "electron";
 import updaterPkg from "electron-updater";
-import { readFileSync, writeFileSync, existsSync, mkdirSync, appendFileSync } from "node:fs";
-import { createHash } from "node:crypto";
-import { basename, join, resolve } from "node:path";
+import {
+  readFileSync, writeFileSync, existsSync, mkdirSync, appendFileSync,
+  copyFileSync, unlinkSync, rmSync, statSync, readdirSync,
+} from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { basename, extname, join, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createSecretStore, loadKeyringEntry } from "./secret-store.mjs";
 import { createUpdater } from "./updater.mjs";
@@ -25,6 +28,7 @@ const {
 } = await import(pathToFileURL(coreEntry).href);
 
 const DEFAULT_CONFIG = {
+  activeNotebookId: "",
   notebookPath: "",
   baseUrl: "https://api.siliconflow.cn/v1",
   embedModel: "Qwen/Qwen3-Embedding-0.6B",
@@ -107,16 +111,119 @@ function saveConfig() {
 
 const activeChats = new Map();
 
+function managedNotebooksDir() {
+  return join(app.getPath("userData"), "notebooks");
+}
+
+function isManagedPath(targetPath) {
+  if (!targetPath) return false;
+  const base = resolve(managedNotebooksDir()).toLowerCase();
+  const target = resolve(targetPath).toLowerCase();
+  return target.startsWith(base + sep);
+}
+
 function notebookId() {
-  if (!config.notebookPath) return "default";
-  const normalized = resolve(config.notebookPath);
-  const existing = kb?.findNotebookIdByRootPath?.(normalized);
-  if (existing) return existing;
-  return createHash("sha256").update(normalized.toLowerCase()).digest("hex").slice(0, 12);
+  if (config.activeNotebookId && kb?.getNotebook?.(config.activeNotebookId)) {
+    return config.activeNotebookId;
+  }
+  if (config.notebookPath) {
+    const normalized = resolve(config.notebookPath);
+    const existing = kb?.findNotebookIdByRootPath?.(normalized);
+    if (existing) return existing;
+    return createHash("sha256").update(normalized.toLowerCase()).digest("hex").slice(0, 12);
+  }
+  const list = kb?.listNotebooks?.() ?? [];
+  if (list.length > 0) return list[0].id;
+  return "default";
+}
+
+function activeNotebookPath() {
+  const nb = kb?.getNotebook?.(notebookId());
+  return nb?.rootPath || config.notebookPath || "";
 }
 
 function notebookName() {
-  return config.notebookPath ? basename(config.notebookPath) : "default";
+  const nb = kb?.getNotebook?.(notebookId());
+  if (nb?.name) return nb.name;
+  const root = activeNotebookPath();
+  return root ? basename(root) : "default";
+}
+
+function ensureManagedNotebook(name = "默认笔记本") {
+  const id = `nb-${randomBytes(4).toString("hex")}`;
+  const dir = join(managedNotebooksDir(), id);
+  mkdirSync(dir, { recursive: true });
+  kb.upsertNotebook(id, name.trim() || "新笔记本", dir);
+  kb.setCloudIndexingConsent(id, config.cloudConsent);
+  config.activeNotebookId = id;
+  config.notebookPath = dir;
+  saveConfig();
+  return { id, name: kb.getNotebook(id)?.name ?? name, rootPath: dir, managed: true };
+}
+
+function collectTextFiles(inputPaths) {
+  const supported = new Set([".txt", ".md"]);
+  const files = [];
+  const skipped = [];
+  const walk = (p) => {
+    let st;
+    try { st = statSync(p); } catch { skipped.push({ path: p, reason: "路径不存在" }); return; }
+    if (st.isDirectory()) {
+      for (const entry of readdirSync(p, { withFileTypes: true })) {
+        if (entry.name.startsWith(".") || entry.name === "node_modules") continue;
+        walk(join(p, entry.name));
+      }
+      return;
+    }
+    if (!st.isFile()) return;
+    if (supported.has(extname(p).toLowerCase())) {
+      files.push(p);
+    } else {
+      skipped.push({ path: basename(p), reason: "仅支持 .txt / .md" });
+    }
+  };
+  for (const p of inputPaths ?? []) {
+    if (typeof p === "string" && p.trim()) walk(p.trim());
+  }
+  return { files, skipped };
+}
+
+function uniqueDestPath(dir, filename) {
+  const ext = extname(filename);
+  const stem = filename.slice(0, filename.length - ext.length);
+  let candidate = join(dir, filename);
+  let idx = 2;
+  while (existsSync(candidate)) {
+    candidate = join(dir, `${stem} (${idx++})${ext}`);
+  }
+  return candidate;
+}
+
+async function importPathsToActiveNotebook(inputPaths) {
+  const { files, skipped } = collectTextFiles(inputPaths);
+  if (!files.length) {
+    return { imported: [], skipped, scan: null };
+  }
+  let targetDir = activeNotebookPath();
+  if (!targetDir || !kb.getNotebook(notebookId())) {
+    const created = ensureManagedNotebook("默认笔记本");
+    targetDir = created.rootPath;
+  }
+  mkdirSync(targetDir, { recursive: true });
+  const resolvedTarget = resolve(targetDir).toLowerCase();
+  const imported = [];
+  for (const src of files) {
+    const resolvedSrc = resolve(src);
+    if (resolvedSrc.toLowerCase().startsWith(resolvedTarget + sep)) {
+      imported.push(basename(src));
+      continue;
+    }
+    const dest = uniqueDestPath(targetDir, basename(src));
+    copyFileSync(resolvedSrc, dest);
+    imported.push(basename(dest));
+  }
+  const scan = await scanCurrent();
+  return { imported, skipped, scan };
 }
 
 function isLocalUrl(url) {
@@ -151,13 +258,15 @@ function modelDeps() {
 }
 
 async function scanCurrent() {
-  if (!config.notebookPath) throw new Error("尚未选择笔记本目录");
+  const rootPath = activeNotebookPath();
+  if (!rootPath) throw new Error("尚未选择或创建笔记本");
   const deps = modelDeps();
-  kb.upsertNotebook(notebookId(), notebookName(), config.notebookPath);
-  kb.setCloudIndexingConsent(notebookId(), config.cloudConsent);
+  const id = notebookId();
+  kb.upsertNotebook(id, notebookName(), rootPath);
+  kb.setCloudIndexingConsent(id, config.cloudConsent);
   try {
     return await scanNotebook({
-      kb, notebookId: notebookId(), rootPath: config.notebookPath,
+      kb, notebookId: id, rootPath,
       embed: deps.embed, embeddingProfileId: deps.embeddingProfileId, embeddingIsLocal: deps.isLocal,
       onProgress: (progress) => win?.webContents.send("scan:progress", progress),
     });
@@ -189,7 +298,7 @@ function planChatMode(scope) {
   for (const file of files) {
     let bytes;
     try {
-      bytes = readFileSync(join(config.notebookPath, file.relPath));
+      bytes = readFileSync(join(activeNotebookPath(), file.relPath));
     } catch {
       return { mode: "agentic", estimatedTokens: null, threshold, fullReadFiles: null, reason: "来源文件读取失败" };
     }
@@ -208,11 +317,19 @@ function planChatMode(scope) {
 }
 
 function registerIpc() {
-  const configView = () => ({
-    ...config, hasKey: Boolean(apiKey), fts5: kb.assertFts5(),
-    secretBackend: secretStore.backend, secretNote: secretStore.note,
-    aliasesText: formatAliasGroups(kb.getNotebookAliases(notebookId())),
-  });
+  const configView = () => {
+    const id = notebookId();
+    const rootPath = activeNotebookPath();
+    return {
+      ...config,
+      activeNotebookId: id,
+      notebookPath: rootPath,
+      activeNotebookManaged: isManagedPath(rootPath),
+      hasKey: Boolean(apiKey), fts5: kb.assertFts5(),
+      secretBackend: secretStore.backend, secretNote: secretStore.note,
+      aliasesText: formatAliasGroups(kb.getNotebookAliases(id)),
+    };
+  };
   ipcMain.handle("config:get", configView);
   ipcMain.handle("config:set", (_e, next) => {
     const { apiKey: newKey, aliasesText, ...rest } = next;
@@ -297,16 +414,103 @@ function registerIpc() {
     const results = await Promise.all(tasks);
     return { ok: results.every((r) => r.ok), results };
   });
+  ipcMain.handle("notebooks:list", () => {
+    const currentId = notebookId();
+    return kb.listNotebooks().map((nb) => ({
+      ...nb,
+      managed: isManagedPath(nb.rootPath),
+      active: nb.id === currentId,
+    }));
+  });
+  ipcMain.handle("notebooks:create", async (_e, opts = {}) => {
+    const mode = opts.mode === "folder" ? "folder" : "managed";
+    const rawName = String(opts.name ?? "").trim();
+    if (mode === "managed") {
+      return ensureManagedNotebook(rawName || "新笔记本");
+    }
+    let folderPath = String(opts.folderPath ?? "").trim();
+    if (!folderPath) {
+      const picked = await dialog.showOpenDialog(win, { properties: ["openDirectory"] });
+      if (picked.canceled || !picked.filePaths[0]) return null;
+      folderPath = picked.filePaths[0];
+    }
+    const normalized = resolve(folderPath);
+    const existingId = kb.findNotebookIdByRootPath(normalized);
+    const id = existingId || createHash("sha256").update(normalized.toLowerCase()).digest("hex").slice(0, 12);
+    kb.upsertNotebook(id, rawName || basename(normalized), normalized);
+    kb.setCloudIndexingConsent(id, config.cloudConsent);
+    config.activeNotebookId = id;
+    config.notebookPath = normalized;
+    saveConfig();
+    const scan = await scanCurrent();
+    return { id, name: kb.getNotebook(id)?.name ?? basename(normalized), rootPath: normalized, managed: false, scan };
+  });
+  ipcMain.handle("notebooks:switch", (_e, id) => {
+    const nb = kb.getNotebook(String(id ?? ""));
+    if (!nb) throw new Error("目标笔记本不存在");
+    config.activeNotebookId = nb.id;
+    config.notebookPath = nb.rootPath;
+    saveConfig();
+    return { ...nb, managed: isManagedPath(nb.rootPath) };
+  });
+  ipcMain.handle("notebooks:rename", (_e, id, newName) => {
+    const name = kb.renameNotebook(String(id ?? ""), String(newName ?? ""));
+    return { id: String(id), name };
+  });
+  ipcMain.handle("notebooks:delete", (_e, id, removeManagedFiles = false) => {
+    const targetId = String(id ?? "");
+    const deleted = kb.deleteNotebook(targetId);
+    if (!deleted) return { deleted: false };
+    if (removeManagedFiles && isManagedPath(deleted.rootPath)) {
+      try { rmSync(deleted.rootPath, { recursive: true, force: true }); } catch { /* ignore */ }
+    }
+    if (config.activeNotebookId === targetId || resolve(config.notebookPath || "") === resolve(deleted.rootPath || "")) {
+      const next = kb.listNotebooks()[0] ?? null;
+      config.activeNotebookId = next?.id ?? "";
+      config.notebookPath = next?.rootPath ?? "";
+      saveConfig();
+    }
+    return { deleted: true, activeNotebookId: config.activeNotebookId };
+  });
   ipcMain.handle("notebook:pick", async () => {
     const result = await dialog.showOpenDialog(win, { properties: ["openDirectory"] });
     if (result.canceled) return null;
-    config.notebookPath = result.filePaths[0];
+    const normalized = resolve(result.filePaths[0]);
+    const existingId = kb.findNotebookIdByRootPath(normalized);
+    const id = existingId || createHash("sha256").update(normalized.toLowerCase()).digest("hex").slice(0, 12);
+    config.activeNotebookId = id;
+    config.notebookPath = normalized;
     saveConfig();
     const scan = await scanCurrent();
-    return { path: config.notebookPath, scan };
+    return { path: normalized, scan };
   });
   ipcMain.handle("notebook:scan", async () => scanCurrent());
   ipcMain.handle("sources:list", () => kb.listFiles({ notebookId: notebookId() }));
+  ipcMain.handle("sources:importDialog", async () => {
+    const picked = await dialog.showOpenDialog(win, {
+      properties: ["openFile", "multiSelections"],
+      filters: [{ name: "纯文本文档 (.txt / .md)", extensions: ["txt", "md"] }],
+    });
+    if (picked.canceled || !picked.filePaths.length) {
+      return { imported: [], skipped: [], scan: null };
+    }
+    return importPathsToActiveNotebook(picked.filePaths);
+  });
+  ipcMain.handle("sources:importPaths", async (_e, paths) => importPathsToActiveNotebook(paths));
+  ipcMain.handle("sources:remove", (_e, fileId) => {
+    const id = notebookId();
+    const rootPath = activeNotebookPath();
+    const removed = kb.deleteFile(id, Number(fileId));
+    if (!removed) return { removed: false, managedDeleted: false };
+    let managedDeleted = false;
+    if (isManagedPath(rootPath)) {
+      try {
+        unlinkSync(join(rootPath, removed.relPath));
+        managedDeleted = true;
+      } catch { /* ignore */ }
+    }
+    return { removed: true, relPath: removed.relPath, managedDeleted };
+  });
   ipcMain.handle("insights:generate", async () => {
     assertCloudConsent();
     const deps = modelDeps();
@@ -324,7 +528,8 @@ function registerIpc() {
     }
     return { generated: done };
   });
-  ipcMain.handle("sections:generate", async (event) => {
+  ipcMain.handle("sections:list", () => kb.listSectionSummaries({ notebookId: notebookId() }));
+  ipcMain.handle("sections:generate", async (event, opts = {}) => {
     assertCloudConsent();
     const deps = modelDeps();
     const nbId = notebookId();
@@ -335,11 +540,15 @@ function registerIpc() {
       scope: { notebookId: nbId, allowedFileIds: nonAiIds },
       profile: { baseUrl: config.baseUrl, model: config.chatModel, secretRef: "main" },
       resolveSecret: deps.resolveSecret,
+      force: Boolean(opts?.force),
       onProgress: (progress) => event.sender.send("sections:progress", progress),
     });
   });
+  ipcMain.handle("sections:update", (_e, { fileId, sectionIndex, summary }) => ({
+    updated: kb.updateSectionSummary({ notebookId: notebookId() }, Number(fileId), Number(sectionIndex), String(summary ?? "")),
+  }));
   ipcMain.handle("note:save", async (_e, question, answer, citations) =>
-    saveAnswerAsNote(kb, notebookId(), config.notebookPath, question, answer, citations));
+    saveAnswerAsNote(kb, notebookId(), activeNotebookPath(), question, answer, citations));
   ipcMain.handle("source:read", (_e, chunkId, radius) =>
     kb.readChunk({ notebookId: notebookId() }, chunkId, radius ?? 1));
   ipcMain.handle("chat:mode", (_e, allowedFileIds) => {
@@ -352,6 +561,7 @@ function registerIpc() {
   });
   ipcMain.handle("chat:list", () => kb.listConversations(notebookId()));
   ipcMain.handle("chat:get", (_e, id) => kb.getConversation(id));
+  ipcMain.handle("chat:delete", (_e, id) => ({ deleted: kb.deleteConversation(Number(id)) }));
   ipcMain.handle("chat:abort", (_e, requestId) => {
     activeChats.get(requestId)?.abort();
     return true;
@@ -410,7 +620,7 @@ function registerIpc() {
           onReasoning,
           onStep: (step) => event.sender.send("chat:step", { requestId, step }),
           signal: controller.signal,
-          maxSteps: 4,
+          maxSteps: 6,
           maxToolChars: 24000,
           fallbackSearch: () => hybridSearch(deps, scope, question, { topK: 8, neighborRadius: 1 }),
         });

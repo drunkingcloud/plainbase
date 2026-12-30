@@ -1,14 +1,25 @@
-const { contextBridge, ipcRenderer } = require("electron");
+const { contextBridge, ipcRenderer, webUtils } = require("electron");
 
 contextBridge.exposeInMainWorld("kb", {
   getConfig: () => ipcRenderer.invoke("config:get"),
   setConfig: (next) => ipcRenderer.invoke("config:set", next),
   testConfig: (draft) => ipcRenderer.invoke("config:test", draft),
+  listNotebooks: () => ipcRenderer.invoke("notebooks:list"),
+  createNotebook: (opts) => ipcRenderer.invoke("notebooks:create", opts),
+  switchNotebook: (id) => ipcRenderer.invoke("notebooks:switch", id),
+  renameNotebook: (id, newName) => ipcRenderer.invoke("notebooks:rename", id, newName),
+  deleteNotebook: (id, removeManagedFiles) => ipcRenderer.invoke("notebooks:delete", id, removeManagedFiles),
   pickNotebook: () => ipcRenderer.invoke("notebook:pick"),
   scan: () => ipcRenderer.invoke("notebook:scan"),
   listSources: () => ipcRenderer.invoke("sources:list"),
+  importFilesDialog: () => ipcRenderer.invoke("sources:importDialog"),
+  importPaths: (paths) => ipcRenderer.invoke("sources:importPaths", paths),
+  removeSource: (fileId) => ipcRenderer.invoke("sources:remove", fileId),
+  getPathForFile: (file) => webUtils.getPathForFile(file),
   generateInsights: () => ipcRenderer.invoke("insights:generate"),
-  generateSections: () => ipcRenderer.invoke("sections:generate"),
+  listSections: () => ipcRenderer.invoke("sections:list"),
+  generateSections: (opts) => ipcRenderer.invoke("sections:generate", opts),
+  updateSectionSummary: (payload) => ipcRenderer.invoke("sections:update", payload),
   onSectionsProgress: (cb) => ipcRenderer.on("sections:progress", (_e, progress) => cb(progress)),
   saveNote: (question, answer, citations) => ipcRenderer.invoke("note:save", question, answer, citations),
   readSource: (chunkId, radius) => ipcRenderer.invoke("source:read", chunkId, radius),
@@ -18,6 +29,7 @@ contextBridge.exposeInMainWorld("kb", {
   chatMode: (allowedFileIds) => ipcRenderer.invoke("chat:mode", allowedFileIds),
   listConversations: () => ipcRenderer.invoke("chat:list"),
   getConversation: (id) => ipcRenderer.invoke("chat:get", id),
+  deleteConversation: (id) => ipcRenderer.invoke("chat:delete", id),
   latestConversation: () => ipcRenderer.invoke("chat:latest"),
   newConversation: () => ipcRenderer.invoke("chat:new"),
   onToken: (cb) => {

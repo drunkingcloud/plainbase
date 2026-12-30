@@ -24,6 +24,12 @@
   - `packages/core/src/db.ts` & `sections.ts`：新增 `section_summaries` 表（文件变更重索引自动清空）与 `notebooks.aliases_json` 迁移列；新增 `planFileSections()` / `generateSectionSummaries()`（按真实标题或无标题 4–20 虚拟节生成 1–2 句泛用摘要）与 `parseAliasGroups()` / `formatAliasGroups()`。
   - `packages/core/src/tools.ts` & `retrieval.ts` & `agent.ts`：`get_outline` 对已生成导览的文件优先展示带摘要的章节地图；`hybridSearchDetailed` 支持按笔记本别名表自动做同 `scope` FTS 展开；`agent.ts` 补充通读完整段落、注意同段转折与自我纠正的提示词约束。
   - 桌面端新增左栏「生成章节导览」按钮（受 `assertCloudConsent` 保护并实时展示进度）与设置页「术语 / 译名 / 别名表」多行输入框（保存不触发重扫）；`test-core.mjs` 补齐 3 项离线单测（桌面端真机实测待验收）。
+- 多笔记本工作台、拖拽/手动导入与删除对话（NotebookLM 交互对齐）：
+  - `packages/core/src/db.ts`：新增 `getNotebook()`、`renameNotebook()`、`deleteFile()`、`deleteNotebook()`（事务级联清理 `chunks_fts` / `chunks` / `embeddings` / `section_summaries` / `conversations`），并在 `test-core.mjs` 补齐跨笔记本隔离与级联清理回归单测。
+  - `apps/desktop`：左栏新增多笔记本切换下拉框、「+ 新建」（自由笔记本托管目录 `userData/notebooks/<id>/` 或关联本地目录）、「管理」（重命名/删除，外部目录绝不删原文件）；支持「+ 导入文件」多选及左栏拖拽 `.txt`/`.md` 文件或文件夹导入（使用 Electron `webUtils.getPathForFile`），支持单篇来源「× 移除」；右上角历史对话栏新增「删除」按钮（确认后删除并自动切换下一条对话）。
+- 穷举研究协议（`grep_text` + 批量 `read_source`）与可编辑章节导览弹窗：
+  - `packages/core/src/db.ts`、`tools.ts`、`agent.ts`：新增受 `scope` 约束的全书多词字面扫描 `grepChunks()` / `grepText()`（排在翻书工具首位、按词统计命中行数、不走 Top-8 截断）与 `readSources()` 批量精读（单次最多 12 片）；`runAgenticChat()` 默认上限提升至 6 轮并升级为泛用穷举研究协议（多词全书扫描 → 批量核验上下文 → 区分实证与推测/提议/拒绝 → 防重计数）；外部 MCP 仍严格保持 4 工具契约不变。
+  - `packages/core/src/sections.ts` & `apps/desktop`：自动识别纯文本常见中英文章节行（如 `第X章` / `Chapter X`），6 点均匀采样 6,000 字生成 3–5 句高信息密度导览；生成完成后左栏按钮自动切换为「查看章节导览（N）」，点击打开弹窗支持逐节查看、手工编辑保存（`sections:update`）或确认后强制「重新生成全部」（`force: true`）。
 - MCP A+B 接管能力（`--admin` 显式开关，默认 4 个只读工具契约不变）：`apps/cli/src/kb.mjs` 新增 8 个数据库/运维工具（`list_notebooks`、`get_app_status`、`get_logs`、`scan_notebook`、`list_conversations`、`get_conversation`、`delete_conversation`、`save_note`）与 3 个 Live Bridge 工具（`desktop_status`、`desktop_logs`、`desktop_action`）；桌面端新增 `apps/desktop/src/bridge.mjs`（仅监听 `127.0.0.1`、随机 Bearer Token 写 `userData/bridge.json`、拒绝带 `Origin` 请求）并捕获渲染层 `console-message` warning/error 与主进程错误供实时查询。新增 `test-bridge.mjs` 并扩展 `test-mcp-sdk.mjs` 验证 `--admin`。
 - 桌面端自动更新（GitHub Releases）：接入 `electron-updater` 与 `publish` 配置（`drunkingcloud/plainbase`）；NSIS 安装版支持检查 → 下载进度 → 一键重启更新，Portable 便携版回退到 GitHub Releases API 比对版本号并打开下载页，开发模式禁用；新增启动自动检查开关（默认开启、离线静默失败）与离线单元测试 `apps/desktop/scripts/test-updater.mjs`。
 - 新增 `.github/workflows/release.yml`：推送 `v*` Tag 时在 `windows-latest` 自动运行 `npm run dist:win` 并发布 NSIS/Portable 安装包、`latest.yml` 与 `.blockmap` 到 GitHub Releases（尚未触发真实 Tag 验证）。

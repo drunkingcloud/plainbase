@@ -396,7 +396,7 @@ assert.equal(normalMock.requests.length, 3);
 assert.ok(Array.isArray(normalMock.requests[0].body.tools), "带工具请求应包含 tools 数组");
 assert.equal(normalMock.requests[0].body.tools[0].type, "function");
 assert.equal(normalMock.requests[0].body.stream, false);
-assert.equal(normalMock.requests[0].body.tools.length, 4, "应注册全部 4 个知识工具");
+assert.equal(normalMock.requests[0].body.tools.length, 5, "应注册全部 5 个内置翻书工具（含 grep_text）");
 for (const tool of normalMock.requests[0].body.tools) {
   assert.ok(!("scope" in (tool.function.parameters?.properties ?? {})), `${tool.function.name} 参数不得包含 scope`);
 }
@@ -615,4 +615,50 @@ kbAlias.close();
 
 kb.close();
 kbNovel.close();
+// ---- 回归测试（多笔记本管理与删除文件级联清理） ----
+const mgmtKb = new KnowledgeBase(":memory:");
+mgmtKb.upsertNotebook("nb-a", "哲学笔记本", "/tmp/nb-a");
+mgmtKb.upsertNotebook("nb-b", "文学笔记本", "/tmp/nb-b");
+assert.equal(mgmtKb.getNotebook("nb-a")?.name, "哲学笔记本");
+assert.equal(mgmtKb.renameNotebook("nb-a", "康德研究"), "康德研究");
+assert.throws(() => mgmtKb.renameNotebook("nb-a", "文学笔记本"), /同名/);
+mgmtKb.indexFile("nb-a", "批判.md", "sha-a1", "utf-8", chunkText("# 先验感性论\n\n时间与空间是直观形式。\n"));
+mgmtKb.indexFile("nb-b", "小说.md", "sha-b1", "utf-8", chunkText("# 第一章\n\n独立笔记本内容。\n"));
+const fileA = mgmtKb.listFiles({ notebookId: "nb-a" })[0];
+const convA = mgmtKb.createConversation("nb-a");
+mgmtKb.appendExchange(convA, "问", "答", [], "agentic");
+assert.equal(mgmtKb.deleteFile("nb-b", fileA.id), null, "跨笔记本删文件必须被隔离拒绝");
+assert.equal(mgmtKb.deleteFile("nb-a", fileA.id)?.relPath, "批判.md");
+assert.equal(mgmtKb.listFiles({ notebookId: "nb-a" }).length, 0);
+assert.equal(mgmtKb.ftsSearch({ notebookId: "nb-a" }, "直观形式", 5).length, 0, "删文件必须清理 FTS5");
+mgmtKb.indexFile("nb-a", "批判2.md", "sha-a2", "utf-8", chunkText("# 续篇\n\n先验逻辑。\n"));
+assert.equal(mgmtKb.deleteNotebook("nb-a")?.rootPath, "/tmp/nb-a");
+assert.equal(mgmtKb.getNotebook("nb-a"), null);
+assert.equal(mgmtKb.listConversations("nb-a").length, 0);
+assert.equal(mgmtKb.listFiles({ notebookId: "nb-b" }).length, 1, "删笔记本不得影响其他笔记本");
+mgmtKb.close();
+
+// ---- 回归测试（多词全书 grep_text / 批量 read_source / 编辑章节导览） ----
+const grepKb = new KnowledgeBase(":memory:");
+grepKb.upsertNotebook("g1", "穷举测试", root);
+grepKb.indexFile("g1", "全书.txt", "sha-g1", "utf-8", chunkText([
+  "第一章：开头先提到毓婷的塑料板被扔在纸篓里。",
+  "第二章：普通日常描写。",
+  "第三章：隔天又发现一板用过的事后药壳。",
+].join("\n\n")));
+const gTools = new KnowledgeTools({ kb: grepKb, embeddingProfileId: "fake", rerank: null }, { notebookId: "g1" });
+const gRes = gTools.grepText(["避孕药", "事后药", "毓婷"]);
+assert.equal(gRes.structuredContent.termCounts["毓婷"], 1);
+assert.equal(gRes.structuredContent.termCounts["事后药"], 1);
+assert.equal(gRes.structuredContent.termCounts["避孕药"], 0);
+assert.ok(gRes.content[0].text.includes("毓婷=1行") && gRes.content[0].text.includes("事后药=1行"));
+const hitIds = gRes.structuredContent.hits.map((h) => h.chunkId);
+const batchRead = gTools.readSources(hitIds, 0);
+assert.ok(batchRead.structuredContent.locators.length >= 1, "readSources 应能批量精读多处命中");
+const gFile = grepKb.listFiles({ notebookId: "g1" })[0];
+grepKb.replaceSectionSummaries(gFile.id, [{ sectionIndex: 0, heading: "", startChunkId: hitIds[0], startLine: 1, endLine: 5, chunkCount: 1, summary: "旧导览" }]);
+assert.equal(grepKb.updateSectionSummary({ notebookId: "g1" }, gFile.id, 0, "人工修正后的导览"), true);
+assert.equal(grepKb.listSectionSummaries({ notebookId: "g1" }, gFile.id)[0].summary, "人工修正后的导览");
+grepKb.close();
+
 console.log("全部测试通过: FTS5 / 同意门禁 / .kbignore / GBK / 增量 / chunker 行号 / 4 工具 / scope 隔离 / 双模式路由 / 全文拼装 / 对话持久化 / 回归用例 / 位置分桶 / 虚拟锚点 / agent 多轮与降级");

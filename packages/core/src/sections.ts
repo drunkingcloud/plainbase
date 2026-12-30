@@ -74,17 +74,36 @@ export function formatAliasGroups(groups: string[][]): string {
     .join("\n");
 }
 
-function buildSampleText(chunks: SourceLocator[], maxChars = SAMPLE_MAX_CHARS): string {
+function buildSampleText(chunks: SourceLocator[], maxChars = 6000): string {
   if (!chunks.length) return "";
-  const indices = [...new Set([0, Math.floor((chunks.length - 1) / 2), chunks.length - 1])];
-  const separators = Math.max(0, indices.length - 1) * 5; // "\n...\n"
-  const budgetPerPart = Math.max(1, Math.floor((maxChars - separators) / indices.length));
+  const full = chunks.map((c) => c.text.trim()).join("\n\n");
+  if (full.length <= maxChars) return full;
+  // 均匀多点采样（最多取 6 片，覆盖首/中/尾各段，避免大节只抽头尾丢掉中间大部分内容）
+  const sampleCount = Math.min(6, chunks.length);
+  const indices: number[] = [];
+  for (let i = 0; i < sampleCount; i++) {
+    const idx = Math.min(chunks.length - 1, Math.round((i * (chunks.length - 1)) / (sampleCount - 1)));
+    if (!indices.includes(idx)) indices.push(idx);
+  }
+  const separators = Math.max(0, indices.length - 1) * 5;
+  const budgetPerPart = Math.max(200, Math.floor((maxChars - separators) / indices.length));
   const parts = indices.map((idx) => {
     const text = chunks[idx].text.trim();
     return text.length > budgetPerPart ? text.slice(0, budgetPerPart) : text;
   });
   const joined = parts.join("\n...\n");
   return joined.length > maxChars ? joined.slice(0, maxChars) : joined;
+}
+
+const PLAIN_CHAPTER_RE = /^(?:第[零一二三四五六七八九十百千万两0-9]+[卷部篇章回节集话](?:[\s:：、.\-—]+.*)?|卷[零一二三四五六七八九十0-9]+(?:[\s:：、.\-—]+.*)?|Chapter\s+[0-9IVX]+(?:[\s:：.\-—]+.*)?|Part\s+[0-9IVX]+(?:[\s:：.\-—]+.*)?)$/i;
+
+function detectPlainChapterHeading(text: string): string {
+  for (const raw of text.split("\n").slice(0, 3)) {
+    const line = raw.trim();
+    if (!line || line.length > 48) continue;
+    if (PLAIN_CHAPTER_RE.test(line)) return line;
+  }
+  return "";
 }
 
 function makeSection(sectionIndex: number, heading: string, chunks: SourceLocator[]): PlannedSection {
@@ -123,10 +142,38 @@ export function planFileSections(kb: KnowledgeBase, scope: Scope, fileId: number
     return groups.map((group, index) => makeSection(index, group.heading, group.chunks));
   }
 
+  // 纯文本章节识别（如「第二十二章：事后药」「Chapter 3」「第一篇」等）
+  const plainChapters: { heading: string; chunks: SourceLocator[] }[] = [];
+  for (const chunk of chunks) {
+    const detected = detectPlainChapterHeading(chunk.text);
+    if (detected) {
+      plainChapters.push({ heading: detected, chunks: [chunk] });
+    } else if (plainChapters.length > 0) {
+      plainChapters[plainChapters.length - 1].chunks.push(chunk);
+    } else {
+      plainChapters.push({ heading: "开篇", chunks: [chunk] });
+    }
+  }
+  if (plainChapters.length >= 2) {
+    if (plainChapters.length <= 50) {
+      return plainChapters.map((g, index) => makeSection(index, g.heading, g.chunks));
+    }
+    const perGroup = Math.ceil(plainChapters.length / 40);
+    const merged: { heading: string; chunks: SourceLocator[] }[] = [];
+    for (let i = 0; i < plainChapters.length; i += perGroup) {
+      const slice = plainChapters.slice(i, i + perGroup);
+      const heading = slice.length === 1
+        ? slice[0].heading
+        : `${slice[0].heading} ～ ${slice[slice.length - 1].heading}`;
+      merged.push({ heading, chunks: slice.flatMap((x) => x.chunks) });
+    }
+    return merged.map((g, index) => makeSection(index, g.heading, g.chunks));
+  }
+
   const singleHeading = headingSet.size === 1 ? [...headingSet][0] : "";
   if (chunks.length <= 4) return [makeSection(0, singleHeading, chunks)];
 
-  const count = Math.min(20, Math.max(4, Math.ceil(chunks.length / 25)));
+  const count = Math.min(30, Math.max(4, Math.ceil(chunks.length / 15)));
   const result: PlannedSection[] = [];
   for (let i = 0; i < count; i++) {
     const start = Math.floor((i * chunks.length) / count);
@@ -139,9 +186,11 @@ export function planFileSections(kb: KnowledgeBase, scope: Scope, fileId: number
 }
 
 const SECTION_SUMMARY_SYSTEM_PROMPT = [
-  "你为本地资料库生成章节导览摘要。",
-  "请用 1-2 句中文概括本节核心内容：若是哲学、人文或技术著作，提炼核心概念、论点与论证推进；若是叙事文本，提炼关键事件、人物关系与转折。",
-  "严禁编造原文没有的内容，不要添加前缀编号、标题或“本节讲了”之类的套话，直接给出摘要本身。",
+  "你为本地资料库生成高信息密度的章节导览摘要（用于长文本全书检索地图）。",
+  "请用 3-5 句中文概括本节实质内容：",
+  "- 若是哲学、人文社科或技术著作：列出核心概念/术语、主要论点与论证推进、关键反驳或结论；",
+  "- 若是叙事或文学文本：列出关键事件与时间地点、主要人物关系变化、重要物件/线索/伏笔与情节转折。",
+  "要求：严格忠于原文，保留具体人名、专名与关键细节（切忌空泛套话），不要添加序号前缀，直接输出摘要。",
 ].join("\n");
 
 function cleanSummary(raw: string): string {

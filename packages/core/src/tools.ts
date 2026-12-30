@@ -165,6 +165,55 @@ export class KnowledgeTools {
     }
   }
 
+  // 内部只读方法（不进外部 MCP 4 工具契约，同样严格锁死 this.scope）：
+  // 供内置多步翻书引擎做全书多词精确穷举扫描。
+  grepText(terms: string[], limit = 40): ToolResult {
+    const clean = (Array.isArray(terms) ? terms : []).map((t) => String(t ?? "").trim()).filter(Boolean);
+    if (!clean.length) {
+      return { content: [{ type: "text", text: "terms 不能为空。" }], structuredContent: {}, isError: true };
+    }
+    const res = this.deps.kb.grepChunks(this.scope, clean, limit);
+    const countsText = Object.entries(res.termCounts)
+      .map(([k, v]) => `${k}=${v}行`)
+      .join(" | ");
+    if (!res.hits.length) {
+      return ok(`全书字面扫描未命中（${countsText}）。可尝试换一组同义词、俗称或关联词再扫。`, res);
+    }
+    const lines = [
+      `全书字面扫描结果（总命中切片: ${res.totalMatchedChunks}，按词命中行数: ${countsText}）：`,
+      ...res.hits.map(
+        (h) =>
+          `[chunk_id=${h.chunkId}] ${h.file}${h.heading ? " > " + h.heading : ""} (L${h.startLine}-L${h.endLine}) [命中: ${h.matchedTerms.join(",")}] ${h.preview}`,
+      ),
+    ];
+    if (res.totalMatchedChunks > res.hits.length) {
+      lines.push(`（已展示前 ${res.hits.length}/${res.totalMatchedChunks} 处命中；可收窄关键词或按需调用 read_source 精读关键 chunk_id）`);
+    }
+    return ok(lines.join("\n"), res);
+  }
+
+  // 内部只读批量精读（受 this.scope 锁死，单次最多 12 个 chunk_id，自动去重并按行号升序）。
+  readSources(chunkIds: number[], neighborRadius = 1): ToolResult {
+    const ids = [...new Set((Array.isArray(chunkIds) ? chunkIds : []).map(Number).filter(Number.isFinite))].slice(0, 12);
+    if (!ids.length) {
+      return { content: [{ type: "text", text: "chunk_ids 不能为空。" }], structuredContent: { locators: [] }, isError: true };
+    }
+    const radius = Math.min(Math.max(Number(neighborRadius ?? 1) || 0, 0), 5);
+    const byId = new Map<number, SourceLocator>();
+    for (const id of ids) {
+      for (const loc of this.deps.kb.readChunk(this.scope, id, radius)) {
+        if (!byId.has(loc.chunkId)) byId.set(loc.chunkId, loc);
+      }
+    }
+    const locators = [...byId.values()].sort(
+      (a, b) => a.file.localeCompare(b.file) || a.startLine - b.startLine || a.chunkId - b.chunkId,
+    );
+    if (!locators.length) {
+      return { content: [{ type: "text", text: "指定的 chunk 不存在或不在当前知识库范围内。" }], structuredContent: { locators: [] }, isError: true };
+    }
+    return ok(formatLocators(locators), { locators });
+  }
+
   // 无标题长文虚拟分节：某文件大纲只有 1 条且标题为空、切片数 > 20 时，
   // 生成 10~16 个等距锚点（起始 chunk_id + 行号区间 + 首行前 30 字预览），
   // 让无 Markdown 标题的长篇 .txt 也能直接导航定位。

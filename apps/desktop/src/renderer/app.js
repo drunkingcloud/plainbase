@@ -197,6 +197,28 @@ async function refreshHistorySelect() {
       return `<option value="${c.id}"${selected}>${escapeHtml(title)} (${c.messageCount})</option>`;
     }).join("");
   } catch { /* ignore */ }
+  const delBtn = $("delete-chat");
+  if (delBtn) delBtn.disabled = !conversationId;
+}
+
+let cachedNotebooks = [];
+async function refreshNotebooks() {
+  const select = $("notebook-select");
+  if (!select) return;
+  try {
+    cachedNotebooks = await window.kb.listNotebooks();
+    if (!cachedNotebooks.length) {
+      select.innerHTML = '<option value="">尚未创建笔记本</option>';
+    } else {
+      select.innerHTML = cachedNotebooks.map((nb) => {
+        const badge = nb.managed ? "" : " [目录]";
+        const selected = nb.active ? " selected" : "";
+        return `<option value="${escapeHtml(nb.id)}"${selected}>${escapeHtml(nb.name)}${badge} (${nb.fileCount})</option>`;
+      }).join("");
+    }
+    const manageBtn = $("manage-notebook");
+    if (manageBtn) manageBtn.disabled = cachedNotebooks.length === 0;
+  } catch { /* ignore */ }
 }
 
 function renderConversation(conv) {
@@ -219,17 +241,35 @@ async function restoreConversation() {
 async function refreshSources() {
   const files = await window.kb.listSources();
   $("source-list").innerHTML = files.map((f) => `
-    <li><label><input type="checkbox" value="${f.id}" data-ai="${f.isAiNote ? "1" : "0"}" ${f.isAiNote ? "" : "checked"}>
-    ${escapeHtml(f.relPath)}</label>
+    <li><div class="source-row"><label><input type="checkbox" value="${f.id}" data-ai="${f.isAiNote ? "1" : "0"}" ${f.isAiNote ? "" : "checked"}>
+    ${escapeHtml(f.relPath)}</label><button type="button" class="remove-source" data-id="${f.id}" data-name="${escapeHtml(f.relPath)}" title="移除此来源">×</button></div>
     <div class="meta">${f.charCount} 字符 · ${escapeHtml(f.encoding)}${f.isAiNote ? " · AI 笔记（默认不选）" : ""}</div>
     ${f.summary ? `<div class="summary">${escapeHtml(f.summary)}</div>` : ""}
     ${(f.suggestedQuestions ?? []).map((q) => `<button class="suggest" data-q="${escapeHtml(q)}">${escapeHtml(q)}</button>`).join("")}
     </li>`).join("")
-    || '<li class="muted">暂无来源，先选择笔记本目录。</li>';
+    || '<li class="muted">暂无来源，可点击「+ 导入文件」或直接拖拽 .txt/.md 到此处。</li>';
   document.querySelectorAll("#source-list input[type=checkbox]").forEach((box) => {
     box.addEventListener("change", refreshModeBadge);
   });
+  document.querySelectorAll(".remove-source").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const fileId = Number(btn.dataset.id);
+      const name = btn.dataset.name || `#${fileId}`;
+      if (!confirm(`确定要移除来源「${name}」吗？`)) return;
+      try {
+        const res = await window.kb.removeSource(fileId);
+        if (res.removed) {
+          $("scan-status").textContent = res.managedDeleted
+            ? `已移除「${name}」及其导入副本。`
+            : `已从索引移除「${name}」（外部目录原文件保留）。`;
+          await refreshSources();
+          await refreshNotebooks();
+        }
+      } catch (err) { $("scan-status").textContent = `移除失败：${err.message ?? err}`; }
+    });
+  });
   await refreshModeBadge();
+  await refreshSectionButton();
   document.querySelectorAll(".suggest").forEach((chip) => {
     chip.addEventListener("click", () => {
       $("question").value = chip.dataset.q;
@@ -274,16 +314,156 @@ function reportScan(scan) {
     `已索引 ${scan.indexed.length} 个文件，未变 ${scan.unchanged.length}，跳过 ${scan.skipped.length}，嵌入 ${scan.embeddedChunks} 片。`;
 }
 
-$("pick-notebook").addEventListener("click", async () => {
+async function switchNotebookView() {
+  closeDrawer();
+  await refreshConfig();
+  await refreshNotebooks();
+  await refreshSources();
+  await restoreConversation();
+}
+
+function reportImportResult(res) {
+  scanStartedAt = 0;
+  const parts = [];
+  if (res.imported?.length) parts.push(`已导入 ${res.imported.length} 个文件`);
+  if (res.skipped?.length) parts.push(`跳过 ${res.skipped.length} 个非 .txt/.md 文件`);
+  if (res.scan) parts.push(`嵌入 ${res.scan.embeddedChunks} 片`);
+  $("scan-status").textContent = parts.length ? `${parts.join("，")}。` : "未导入任何文件。";
+}
+
+$("notebook-select").addEventListener("change", async () => {
+  const id = $("notebook-select").value;
+  if (!id) return;
+  try {
+    if (currentRequestId) {
+      window.kb.chatAbort(currentRequestId).catch(() => {});
+      currentRequestId = null;
+      syncAskButtonState();
+    }
+    await window.kb.switchNotebook(id);
+    $("scan-status").textContent = "";
+    await switchNotebookView();
+  } catch (err) { $("scan-status").textContent = `切换失败：${err.message ?? err}`; }
+});
+
+const newNbDialog = $("new-notebook-dialog");
+$("new-notebook").addEventListener("click", () => {
+  const form = $("new-notebook-form");
+  form.name.value = "";
+  form.mode.value = "managed";
+  newNbDialog.showModal();
+});
+$("create-notebook-submit").addEventListener("click", async (event) => {
+  event.preventDefault();
+  const form = $("new-notebook-form");
+  const mode = form.mode.value;
+  const name = form.name.value.trim();
+  newNbDialog.close();
+  if (mode === "folder") beginScan();
+  try {
+    const created = await window.kb.createNotebook({ name, mode });
+    if (!created) { scanStartedAt = 0; $("scan-status").textContent = ""; return; }
+    if (created.scan) reportScan(created.scan);
+    else $("scan-status").textContent = `已创建笔记本「${created.name}」，可拖拽或点击导入文件。`;
+    await switchNotebookView();
+  } catch (err) { scanStartedAt = 0; $("scan-status").textContent = `创建失败：${err.message ?? err}`; }
+});
+
+const manageNbDialog = $("manage-notebook-dialog");
+$("manage-notebook").addEventListener("click", () => {
+  const active = cachedNotebooks.find((n) => n.active);
+  if (!active) return;
+  const form = $("manage-notebook-form");
+  form.name.value = active.name;
+  $("delete-managed-row").hidden = !active.managed;
+  form.removeManagedFiles.checked = true;
+  $("manage-notebook-note").textContent = active.managed
+    ? `自由笔记本 · 托管目录：${active.rootPath}`
+    : `关联本地目录：${active.rootPath}（删除笔记本不会删除硬盘原文件）`;
+  manageNbDialog.showModal();
+});
+$("rename-notebook-submit").addEventListener("click", async (event) => {
+  event.preventDefault();
+  const active = cachedNotebooks.find((n) => n.active);
+  if (!active) return;
+  const newName = $("manage-notebook-form").name.value.trim();
+  if (!newName) return;
+  try {
+    await window.kb.renameNotebook(active.id, newName);
+    manageNbDialog.close();
+    await refreshNotebooks();
+    $("scan-status").textContent = `已重命名为「${newName}」。`;
+  } catch (err) { $("manage-notebook-note").textContent = `重命名失败：${err.message ?? err}`; }
+});
+$("delete-notebook-btn").addEventListener("click", async () => {
+  const active = cachedNotebooks.find((n) => n.active);
+  if (!active) return;
+  const removeFiles = active.managed && $("manage-notebook-form").removeManagedFiles.checked;
+  if (!confirm(`确定删除笔记本「${active.name}」及其所有对话和索引吗？`)) return;
+  try {
+    await window.kb.deleteNotebook(active.id, removeFiles);
+    manageNbDialog.close();
+    $("scan-status").textContent = `已删除笔记本「${active.name}」。`;
+    await switchNotebookView();
+  } catch (err) { $("manage-notebook-note").textContent = `删除失败：${err.message ?? err}`; }
+});
+
+$("import-files").addEventListener("click", async () => {
   beginScan();
   try {
-    const result = await window.kb.pickNotebook();
-    if (!result) return;
-    reportScan(result.scan);
+    const res = await window.kb.importFilesDialog();
+    reportImportResult(res);
     await refreshConfig();
+    await refreshNotebooks();
     await refreshSources();
+  } catch (err) { scanStartedAt = 0; $("scan-status").textContent = `导入失败：${err.message ?? err}`; }
+});
+
+const sourcesPane = $("sources-pane");
+let dragDepth = 0;
+sourcesPane.addEventListener("dragenter", (e) => {
+  e.preventDefault();
+  dragDepth += 1;
+  sourcesPane.classList.add("drop-active");
+});
+sourcesPane.addEventListener("dragover", (e) => {
+  e.preventDefault();
+  if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+});
+sourcesPane.addEventListener("dragleave", () => {
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (dragDepth === 0) sourcesPane.classList.remove("drop-active");
+});
+sourcesPane.addEventListener("drop", async (e) => {
+  e.preventDefault();
+  dragDepth = 0;
+  sourcesPane.classList.remove("drop-active");
+  const dropped = Array.from(e.dataTransfer?.files ?? []);
+  const paths = dropped.map((f) => window.kb.getPathForFile?.(f) || "").filter(Boolean);
+  if (!paths.length) return;
+  beginScan();
+  try {
+    const res = await window.kb.importPaths(paths);
+    reportImportResult(res);
+    await refreshConfig();
+    await refreshNotebooks();
+    await refreshSources();
+  } catch (err) { scanStartedAt = 0; $("scan-status").textContent = `拖入导入失败：${err.message ?? err}`; }
+});
+
+$("delete-chat").addEventListener("click", async () => {
+  if (!conversationId) return;
+  if (!confirm("确定删除当前这条对话记录吗？")) return;
+  if (currentRequestId) {
+    window.kb.chatAbort(currentRequestId).catch(() => {});
+    currentRequestId = null;
+    syncAskButtonState();
+  }
+  try {
+    await window.kb.deleteConversation(conversationId);
+    conversationId = null;
     await restoreConversation();
-  } catch (err) { scanStartedAt = 0; $("scan-status").textContent = `失败：${err.message ?? err}`; }
+  } catch (err) { $("scan-status").textContent = `删除对话失败：${err.message ?? err}`; }
 });
 
 $("rescan").addEventListener("click", async () => {
@@ -305,20 +485,131 @@ $("gen-insights").addEventListener("click", async () => {
   $("gen-insights").disabled = false;
 });
 
+let cachedSections = [];
+async function refreshSectionButton() {
+  const btn = $("gen-sections");
+  if (!btn) return;
+  try {
+    cachedSections = await window.kb.listSections();
+    btn.textContent = cachedSections.length
+      ? `查看章节导览（${cachedSections.length}）`
+      : "生成章节导览";
+  } catch {
+    cachedSections = [];
+    btn.textContent = "生成章节导览";
+  }
+}
+
+function renderSectionsDialog(list) {
+  const container = $("sections-list");
+  container.innerHTML = "";
+  if (!list.length) {
+    container.innerHTML = '<p class="muted">暂无章节导览，可点击「重新生成全部」。</p>';
+    return;
+  }
+  let currentFile = "";
+  for (const s of list) {
+    if (s.file !== currentFile) {
+      currentFile = s.file;
+      const h = document.createElement("div");
+      h.className = "section-file-title";
+      h.textContent = currentFile;
+      container.appendChild(h);
+    }
+    const card = document.createElement("div");
+    card.className = "section-card";
+    const meta = document.createElement("div");
+    meta.className = "section-meta";
+    const titlePart = s.heading ? ` · ${s.heading}` : "";
+    meta.textContent = `第 ${s.sectionIndex + 1} 节${titlePart}（L${s.startLine}-L${s.endLine}，${s.chunkCount} 片）`;
+    const ta = document.createElement("textarea");
+    ta.rows = 2;
+    ta.value = s.summary;
+    ta.dataset.fileId = String(s.fileId);
+    ta.dataset.sectionIndex = String(s.sectionIndex);
+    ta.dataset.original = s.summary;
+    card.appendChild(meta);
+    card.appendChild(ta);
+    container.appendChild(card);
+  }
+}
+
+const sectionsDialog = $("sections-dialog");
+
 window.kb.onSectionsProgress?.((p) => {
-  $("scan-status").textContent = `正在生成章节导览 ${p.doneSections}/${p.totalSections} 节：${p.currentFile}`;
+  const text = `正在生成章节导览 ${p.doneSections}/${p.totalSections} 节：${p.currentFile}`;
+  $("scan-status").textContent = text;
+  if (sectionsDialog.open) $("sections-dialog-status").textContent = text;
 });
 
-$("gen-sections").addEventListener("click", async () => {
+async function runGenerateSections(force = false) {
   $("gen-sections").disabled = true;
-  $("scan-status").textContent = "正在规划并生成章节导览…";
+  $("regenerate-sections-btn").disabled = true;
+  $("save-sections-btn").disabled = true;
+  const startMsg = force ? "正在重新生成全部章节导览…" : "正在规划并生成章节导览…";
+  $("scan-status").textContent = startMsg;
+  if (sectionsDialog.open) $("sections-dialog-status").textContent = startMsg;
   try {
-    const res = await window.kb.generateSections();
-    $("scan-status").textContent = res.generatedSections
+    const res = await window.kb.generateSections({ force });
+    const doneMsg = res.generatedSections
       ? `已为 ${res.generatedFiles} 个文件生成 ${res.generatedSections} 节导览（跳过 ${res.skippedFiles} 个）。`
       : "所有来源已有章节导览（或无可用来源）。";
-  } catch (err) { $("scan-status").textContent = String(err.message ?? err); }
-  $("gen-sections").disabled = false;
+    $("scan-status").textContent = doneMsg;
+    await refreshSectionButton();
+    if (sectionsDialog.open) {
+      renderSectionsDialog(cachedSections);
+      $("sections-dialog-status").textContent = doneMsg;
+    }
+  } catch (err) {
+    const errMsg = String(err.message ?? err);
+    $("scan-status").textContent = errMsg;
+    if (sectionsDialog.open) $("sections-dialog-status").textContent = `生成失败：${errMsg}`;
+  } finally {
+    $("gen-sections").disabled = false;
+    $("regenerate-sections-btn").disabled = false;
+    $("save-sections-btn").disabled = false;
+  }
+}
+
+$("gen-sections").addEventListener("click", async () => {
+  await refreshSectionButton();
+  if (cachedSections.length > 0) {
+    renderSectionsDialog(cachedSections);
+    $("sections-dialog-status").textContent = `共 ${cachedSections.length} 节导览，可直接修改摘要并保存。`;
+    sectionsDialog.showModal();
+    return;
+  }
+  await runGenerateSections(false);
+});
+
+$("save-sections-btn").addEventListener("click", async () => {
+  const inputs = Array.from($("sections-list").querySelectorAll("textarea"));
+  let changed = 0;
+  $("save-sections-btn").disabled = true;
+  try {
+    for (const ta of inputs) {
+      const next = ta.value.trim();
+      if (next === ta.dataset.original) continue;
+      await window.kb.updateSectionSummary({
+        fileId: Number(ta.dataset.fileId),
+        sectionIndex: Number(ta.dataset.sectionIndex),
+        summary: next,
+      });
+      ta.dataset.original = next;
+      changed += 1;
+    }
+    await refreshSectionButton();
+    $("sections-dialog-status").textContent = changed ? `已保存 ${changed} 节修改。` : "没有需要保存的改动。";
+  } catch (err) {
+    $("sections-dialog-status").textContent = `保存失败：${err.message ?? err}`;
+  } finally {
+    $("save-sections-btn").disabled = false;
+  }
+});
+
+$("regenerate-sections-btn").addEventListener("click", async () => {
+  if (!confirm("确定重新生成当前笔记本全部章节导览吗？已手工修改的摘要将被覆盖。")) return;
+  await runGenerateSections(true);
 });
 
 $("close-drawer").addEventListener("click", closeDrawer);
@@ -712,4 +1003,4 @@ window.kb.onBridgeCommand?.(async ({ callId, action, payload }) => {
   }
 });
 
-refreshConfig().then(refreshSources).then(restoreConversation);
+refreshConfig().then(refreshNotebooks).then(refreshSources).then(restoreConversation);

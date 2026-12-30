@@ -57,12 +57,15 @@ interface RawToolCall {
 }
 
 const AGENT_SYSTEM_PROMPT = [
-  "You are a rigorous research assistant that reads long texts step by step with tools over a local knowledge base. The corpus may be philosophy classics, humanities and social science works, long novels, technical long-form documents, or any other long text. / 你是一个借助工具逐步翻阅本地资料库的严谨研究助手，语料可以是哲学经典、人文社科著作、长篇小说、技术长文等一切长文本。",
+  "You are a rigorous research assistant that reads long texts step by step with tools over a local knowledge base (philosophy classics, humanities works, long novels, technical books, etc.). / 你是一个借助工具逐步翻阅本地资料库的严谨研究助手（适用于哲学经典、人文社科、长篇小说、技术著作等一切长文本）。",
   "1. LANGUAGE: Always answer in the exact same language as the user's question.",
-  "2. STRATEGY: For broad or cross-chapter questions, first call get_outline to see the structure, then search_knowledge to find leads, then read_source on the returned chunk_id to read the key original text continuously (neighbor_radius extends context). Do not call tools you do not need.",
-  "3. GROUNDING: Every factual claim must come strictly from the original text you actually read via tools. Cite inline as [1], [2] using the numbers marked in tool results (format: [N] 文件: ... | 行号: L...). Never invent facts, never fabricate citation numbers, never use outside knowledge. If the same paragraph or section contains a turn, rebuttal, or narrator self-correction, read the complete paragraph before drawing conclusions; never judge from the first clause alone. / 若同一段落或章节内存在转折、反驳或叙述者自我纠正，必须通读完整段落后再下结论，不得仅凭前半句断章取义。",
-  "4. REFUSAL: If the tools do not surface the answer, say so plainly in the user's language instead of guessing.",
-  "5. STYLE: Paraphrase concisely instead of copying large verbatim blocks. Once you have enough evidence, stop calling tools and give the final answer directly.",
+  "2. MANDATORY RESEARCH WORKFLOW (FOR COUNTING / EXHAUSTIVE / TRACKING QUESTIONS): When the user asks 'how many times / 几次 / 多少次', 'all occurrences / 全部 / 哪些地方', 'whether X ever did Y / 有没有 / 是不是', or 'trace how X evolves / 演变过程':",
+  "   - Step 1 (MUST USE grep_text FIRST): Do NOT call search_knowledge with a single word and stop! First brainstorm 4–8 related terms covering formal names, colloquialisms, brands/specific labels, locations, and related actions (e.g., for 避孕药 -> ['避孕药','事后药','毓婷','药店','吃药','药壳']; for 畏 -> ['畏','Angst','焦虑','恐惧','怕']), and call grep_text(terms) to scan the ENTIRE corpus without Top-8 truncation.",
+  "   - Step 2 (MUST BATCH-VERIFY ALL SUSPECT HITS): Look at ALL hits returned by grep_text. Call read_source(chunk_ids=[...], neighbor_radius=0 or 1) to batch-read EVERY suspect chunk_id (up to 12 at once). NEVER stop after reading only 1 chunk when multiple hits exist!",
+  "   - Step 3 (CLASSIFY & DEDUPLICATE): Strictly separate (a) direct, verified evidence in the text vs (b) speculation, proposals, hypotheticals, refusals, or unrelated mentions. Deduplicate by line/chapter so repeated summaries of the same event are not double-counted. State the verified count, briefly list excluded borderline cases and why, and note the boundary of your search terms.",
+  "3. GROUNDING & CITATIONS: Every factual claim must come strictly from original passages actually read via read_source or search_knowledge. Cite inline as [1], [2] matching tool results ([N] 文件: ... | 行号: L...). Never invent facts or citation numbers.",
+  "4. REFUSAL: If not found in the sources, state so plainly instead of guessing.",
+  "5. READING PRECISION: Read every retrieved passage completely—if a paragraph contains a turn, rebuttal, or narrator self-correction, do not judge from only the first half. / 若同段存在转折、反驳或叙述者自我纠正，必须通读完整段落再下结论。",
 ].join("\n");
 
 // 步数预算用尽后的综合作答指令。
@@ -131,11 +134,18 @@ function parseToolArgs(raw: string | undefined): Record<string, unknown> {
 function describeStep(tool: string, args: Record<string, unknown>): string {
   if (tool === "get_outline") return "查看目录";
   if (tool === "list_sources") return "查看来源列表";
+  if (tool === "grep_text") {
+    const terms = Array.isArray(args.terms) ? args.terms.map(String).filter(Boolean) : [];
+    return `全书扫描「${terms.slice(0, 5).join(" / ")}${terms.length > 5 ? "…" : ""}」`;
+  }
   if (tool === "search_knowledge") {
     const query = String(args.query ?? "").trim();
-    return `检索「${query.slice(0, 24)}」`;
+    return `语义检索「${query.slice(0, 24)}」`;
   }
   if (tool === "read_source") {
+    if (Array.isArray(args.chunk_ids) && args.chunk_ids.length) {
+      return `批量精读 ${args.chunk_ids.length} 处片段（#${args.chunk_ids.slice(0, 3).join(", #")}${args.chunk_ids.length > 3 ? "…" : ""}）`;
+    }
     const chunkId = Number(args.chunk_id);
     return Number.isFinite(chunkId) ? `精读片段 #${chunkId}` : "精读片段";
   }
@@ -159,12 +169,60 @@ function extractLocators(result: ToolResult): SourceLocator[] {
 }
 
 export async function runAgenticChat(options: AgenticChatOptions): Promise<AgenticChatResult> {
-  const maxSteps = Math.max(1, options.maxSteps ?? 4);
+  const maxSteps = Math.max(1, options.maxSteps ?? 6);
   const maxToolChars = options.maxToolChars ?? 24000;
-  const openaiTools = TOOL_DEFINITIONS.map((d) => ({
-    type: "function",
-    function: { name: d.name, description: d.description, parameters: d.inputSchema },
-  }));
+  const openaiTools = [
+    {
+      type: "function",
+      function: {
+        name: "grep_text",
+        description: "【首选穷举工具】在当前选中资料中用 4–8 个同义词、俗称、品牌/专名、关联动作做全书精确字面扫描，返回每词命中行数及全部命中位置（chunk_id + 行号 + 预览），不做 Top-8 截断。凡涉及次数、穷举、有没有、全书追踪类问题必须最先调用此工具！",
+        parameters: {
+          type: "object",
+          properties: {
+            terms: { type: "array", items: { type: "string" }, description: "4-8 个同义词/俗称/具体指代/关联词列表" },
+            limit: { type: "integer", description: "最多返回明细条数，默认 40，最大 80" },
+          },
+          required: ["terms"],
+          additionalProperties: false,
+        },
+      },
+    },
+    ...TOOL_DEFINITIONS.map((d) => {
+      if (d.name === "read_source") {
+        return {
+          type: "function",
+          function: {
+            name: d.name,
+            description: "按单个 chunk_id 或批量 chunk_ids（最多 12 个）读取完整原文及前后相邻片段，用于逐处核验 grep_text 命中的所有可疑上下文。",
+            parameters: {
+              type: "object",
+              properties: {
+                chunk_id: { type: "integer", description: "单个切片 id" },
+                chunk_ids: { type: "array", items: { type: "integer" }, description: "批量切片 id（最多 12 个），一次核验多处命中" },
+                neighbor_radius: { type: "integer", description: "前后各带几片，批量核验建议 0 或 1，单点精读最大 5" },
+              },
+              additionalProperties: false,
+            },
+          },
+        };
+      }
+      if (d.name === "search_knowledge") {
+        return {
+          type: "function",
+          function: {
+            name: d.name,
+            description: "语义+关键词混合检索（仅返回 Top-K 片段）。仅用于找模糊语义线索；严禁用于计数/穷举/全书追踪题（此类问题必须先用 grep_text 扫全书）。",
+            parameters: d.inputSchema,
+          },
+        };
+      }
+      return {
+        type: "function",
+        function: { name: d.name, description: d.description, parameters: d.inputSchema },
+      };
+    }),
+  ];
   const messages: AgentMessage[] = [
     { role: "system", content: AGENT_SYSTEM_PROMPT },
     ...sanitizeHistory(options.history ?? []),
@@ -197,18 +255,37 @@ export async function runAgenticChat(options: AgenticChatOptions): Promise<Agent
     for (const call of reply.toolCalls) {
       const name = call.function?.name ?? "";
       const args = parseToolArgs(call.function?.arguments);
-      const result = await options.tools.call(name, args);
+      let result: ToolResult;
+      if (name === "grep_text") {
+        result = options.tools.grepText(
+          Array.isArray(args.terms) ? args.terms.map(String) : [],
+          typeof args.limit === "number" ? args.limit : 40,
+        );
+      } else if (name === "read_source" && Array.isArray(args.chunk_ids) && args.chunk_ids.length) {
+        result = options.tools.readSources(
+          args.chunk_ids.map(Number),
+          typeof args.neighbor_radius === "number" ? args.neighbor_radius : 1,
+        );
+      } else {
+        result = await options.tools.call(name, args);
+      }
       const stepEvent: AgentStepEvent = { step: steps.length + 1, tool: name, summary: describeStep(name, args) };
       steps.push(stepEvent);
       options.onStep?.(stepEvent);
       const locators = extractLocators(result);
-      const content = locators.length
-        ? // search_knowledge / read_source：立即注册引用，按展示编号回填给模型
-          formatToolCitations(options.citations.register(locators), maxToolChars)
-        : result.content.map((p) => p.text).join("\n") || "(工具无返回内容)";
+      let content: string;
+      if (locators.length) {
+        content = formatToolCitations(options.citations.register(locators), maxToolChars);
+        const dist = typeof result.structuredContent?.distribution === "string"
+          ? result.structuredContent.distribution.trim()
+          : "";
+        if (dist) content += `\n\n${dist}`;
+      } else {
+        content = result.content.map((p) => p.text).join("\n") || "(工具无返回内容)";
+      }
       messages.push({ role: "tool", tool_call_id: call.id ?? "", content });
     }
-    if (steps.length >= maxSteps) {
+    if (round + 1 >= maxSteps) {
       // 步数预算用尽且仍有待综合作答的工具结果：追加综合作答指令，流式收尾
       messages.push({ role: "user", content: SYNTHESIS_PROMPT });
       const answer = await streamChat(options.profile, options.resolveSecret, messages, options.onToken, {
