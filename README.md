@@ -41,6 +41,7 @@ npm run dist:win
 CLI（开发期用环境变量传 Key）：
 
 ```powershell
+cd apps/cli; npm install; cd ../..
 $env:KB_DB = "./kb.db"
 node apps/cli/src/kb.mjs scan <笔记目录> --notebook 我的笔记 --allow-cloud
 node apps/cli/src/kb.mjs search "你的问题" --notebook 我的笔记
@@ -50,6 +51,7 @@ node apps/cli/src/kb.mjs search "你的问题" --notebook 我的笔记
 
 ```powershell
 node apps/cli/scripts/test/test-core.mjs
+node apps/cli/scripts/test/test-mcp-sdk.mjs
 node apps/desktop/scripts/test-secret-store.mjs
 ```
 

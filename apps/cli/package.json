@@ -1,0 +1,17 @@
+{
+  "name": "@kb/cli",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Plainbase CLI: scan/search/--mcp (official MCP SDK)",
+  "bin": {
+    "kb": "src/kb.mjs"
+  },
+  "scripts": {
+    "test": "node scripts/test/test-core.mjs && node scripts/test/test-mcp-sdk.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "zod": "^4.6.7"
+  }
+}

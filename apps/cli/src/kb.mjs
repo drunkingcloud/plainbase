@@ -4,9 +4,11 @@
 //   KB_DB=./kb.db
 //   KB_EMBED_BASE_URL=https://api.siliconflow.cn/v1  KB_EMBED_MODEL=Qwen/Qwen3-Embedding-0.6B
 //   KB_RERANK_MODEL=Qwen/Qwen3-Reranker-0.6B         KB_API_KEY_ENV=SILICONFLOW_API_KEY
-import { createInterface } from "node:readline";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { z } from "zod";
 import {
-  KnowledgeBase, scanNotebook, KnowledgeTools, TOOL_DEFINITIONS,
+  KnowledgeBase, scanNotebook, KnowledgeTools,
   createEmbedder, createReranker, hybridSearch,
 } from "../../../packages/core/src/index.ts";
 
@@ -67,46 +69,43 @@ async function main() {
     }
     if (!hits.length) console.log("未找到相关片段。");
   } else if (args.includes("--mcp")) {
-    await serveMcp(new KnowledgeTools(deps, scope));
+    await serveMcp(new KnowledgeTools(deps, scope)); // 传输关闭后才返回
   } else {
     console.log("用法:\n  kb scan <目录> --notebook <名称> [--allow-cloud]\n  kb search <问题> --notebook <名称>\n  kb --mcp --notebook <名称>");
   }
   kb.close();
 }
 
-// 最小 MCP stdio 服务（JSON-RPC 2.0，逐行）：initialize / tools/list / tools/call / ping。
-// 正式版可换官方 SDK，工具逻辑在 core 里与传输层解耦，替换成本只在这一层。
+// MCP stdio 服务：传输层用官方 SDK（握手/版本协商/校验/错误格式由 SDK 负责），
+// 工具逻辑在 core 的 KnowledgeTools，scope 构造时锁死，参数不接受 scope。
 async function serveMcp(tools) {
-  const rl = createInterface({ input: process.stdin });
-  const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\n");
-  for await (const line of rl) {
-    if (!line.trim()) continue;
-    let msg;
-    try { msg = JSON.parse(line); } catch { continue; }
-    if (msg.id === undefined) continue; // notification
-    try {
-      let result;
-      if (msg.method === "initialize") {
-        result = {
-          protocolVersion: msg.params?.protocolVersion ?? "2024-11-05",
-          capabilities: { tools: {} },
-          serverInfo: { name: "local-kb", version: "0.1.0" },
-        };
-      } else if (msg.method === "tools/list") {
-        result = { tools: TOOL_DEFINITIONS };
-      } else if (msg.method === "tools/call") {
-        result = await tools.call(msg.params.name, msg.params.arguments ?? {});
-      } else if (msg.method === "ping") {
-        result = {};
-      } else {
-        send({ jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: `method not found: ${msg.method}` } });
-        continue;
-      }
-      send({ jsonrpc: "2.0", id: msg.id, result });
-    } catch (err) {
-      send({ jsonrpc: "2.0", id: msg.id, error: { code: -32603, message: String(err?.message ?? err) } });
-    }
-  }
+  const server = new McpServer({ name: "plainbase", version: "0.1.0" });
+  const run = (name) => async (args) => tools.call(name, args ?? {});
+  server.registerTool("list_sources", {
+    description: "列出当前知识库中可检索的来源文件（相对路径、字符数、是否 AI 笔记、摘要）。",
+    inputSchema: {},
+  }, run("list_sources"));
+  server.registerTool("get_outline", {
+    description: "获取来源文件的标题大纲与起始行号。file_id 省略时返回全部文件大纲。",
+    inputSchema: { file_id: z.number().int().optional().describe("list_sources 返回的文件 id") },
+  }, run("get_outline"));
+  server.registerTool("search_knowledge", {
+    description: "在当前知识库中混合检索（向量+关键词+重排），返回带文件、标题、行号与原文的片段定位对象。引用时使用片段的定位信息，不要自创来源。",
+    inputSchema: {
+      query: z.string().describe("检索问题或关键词"),
+      top_k: z.number().int().optional().describe("返回片段数，默认 8，最大 20"),
+    },
+  }, run("search_knowledge"));
+  server.registerTool("read_source", {
+    description: "按 chunk_id 读取片段原文，可带前后相邻片段扩展上下文。",
+    inputSchema: {
+      chunk_id: z.number().int(),
+      neighbor_radius: z.number().int().optional().describe("前后各带几片，默认 1，最大 3"),
+    },
+  }, run("read_source"));
+  const transport = new StdioServerTransport();
+  await server.connect(transport);
+  await new Promise((resolve) => { transport.onclose = resolve; });
 }
 
 main().catch((err) => {

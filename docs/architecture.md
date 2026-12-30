@@ -16,6 +16,7 @@
 ```
 
 - GUI 与 CLI/MCP 共用同一 core，行为一致；core 只用 erasable TypeScript 语法，Node 24 直接运行 `.ts`。
+- MCP 传输层在 `apps/cli`，用官方 `@modelcontextprotocol/sdk`（McpServer + StdioServerTransport）；core 只提供工具逻辑，不依赖 SDK。
 - `--serve` 鉴权 HTTP 入口为规划项，尚未实现（见 ROADMAP）。
 
 ## core 模块职责（packages/core/src）

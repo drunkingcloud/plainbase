@@ -67,7 +67,7 @@ embedding / rerank / chat 分别可配，支持 Ollama 本地或硅基流动等 
 - 四个工具：`list_sources` / `get_outline` / `search_knowledge` / `read_source`。
 - 工具参数**不接受 scope**；scope 在构造时锁死（外部 MCP 由启动参数锁定 notebook，自研客户端拦截工具调用注入/覆写 scope）。
 - 工具返回稳定 locator 与 structuredContent，不返回展示引用编号。
-- 当前 MCP 传输为手写 stdio JSON-RPC（initialize/tools/list/tools/call/ping）；官方 MCP SDK 替换在 ROADMAP Next。
+- MCP 传输层用官方 SDK（`@modelcontextprotocol/sdk`，McpServer + StdioServerTransport，工具参数以 zod schema 声明）；握手、版本协商、参数校验与错误格式由 SDK 负责，工具逻辑在 core 与传输解耦。
 - `--serve` 鉴权 HTTP 入口**尚未实现**（规划中，见 ROADMAP Later）；实现时必须校验 Origin/Host 防 DNS rebinding 并要求 Bearer Token。
 
 ## 7. 隐私与密钥

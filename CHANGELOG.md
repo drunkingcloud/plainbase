@@ -4,6 +4,9 @@
 
 ## [Unreleased]
 
+### Changed
+- MCP 传输层换官方 SDK（`@modelcontextprotocol/sdk` 1.32.3 + zod）：删除手写 stdio JSON-RPC 分发，`kb --mcp` 改用 McpServer + StdioServerTransport 注册四工具；工具逻辑与 scope 锁死语义不变。新增 SDK Client 真实拉起子进程的冒烟测试（initialize/tools/list/tools/call/错误参数）。
+
 ### Added
 - 文档体系补齐：SPEC、architecture、pitfalls、ROADMAP、CHANGELOG、LICENSE（MIT）。
 
