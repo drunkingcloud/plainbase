@@ -1,0 +1,49 @@
+# Plainbase
+
+Windows 本地极简 RAG 知识库：只支持 `.txt` / `.md`，文本对话体验对标 Gemini Notebook（原 NotebookLM）的 source grounding（源锚定）——回答只使用你选中的来源，每个论断带可点击引用，跳回原文行号。
+
+## 形态：一库三入口
+
+- `packages/core` 零 UI 依赖的核心引擎：编码探测（GBK/UTF-8）、结构感知切片、SQLite（FTS5 中文 bigram + Float32 BLOB 向量内存余弦）、混合检索（向量 + BM25，RRF 融合，可选 rerank）、MCP 工具逻辑、引用注册表。
+- `apps/desktop` Electron 三栏客户端：来源勾选 / 流式对话 / 原文抽屉，主进程进程内直调 core。
+- `apps/cli` CLI 入口：`kb scan` 建索引、`kb search` 调试检索、`kb --mcp --notebook <名称>` 起 MCP stdio 服务（scope 启动锁死）。
+
+## 模型配置
+
+embedding / rerank / chat 三个槽位分别可配，支持 Ollama 本地或硅基流动等 OpenAI 兼容 API。实测默认搭配：
+
+- embedding：`Qwen/Qwen3-Embedding-0.6B`
+- rerank：`Qwen/Qwen3-Reranker-0.6B`（可关闭，纯本地模式无 rerank 端点时自动降级）
+- chat：`Qwen/Qwen3-32B`（引用纪律与综合能力优先；小模型会出现引用格式漂移与误拒答）
+
+云端 embedding 必须按笔记本显式同意，支持 `.kbignore`；API Key 加密存储，不进配置文件明文。
+
+## 运行
+
+需要 Node 24 LTS 线（`node:sqlite` + FTS5）。Electron 45.8.3 内置 Node v24.24 已实测 FTS5 可用。
+
+```powershell
+cd apps/desktop
+npm install
+npm start
+```
+
+CLI（开发期用环境变量传 Key）：
+
+```powershell
+$env:KB_DB = "./kb.db"
+node apps/cli/src/kb.mjs scan <笔记目录> --notebook 我的笔记 --allow-cloud
+node apps/cli/src/kb.mjs search "你的问题" --notebook 我的笔记
+```
+
+## 测试
+
+```powershell
+node apps/cli/scripts/test/test-core.mjs
+```
+
+覆盖 FTS5、云端同意门禁、`.kbignore`、GBK 解码、增量索引、chunker 行号、四个 MCP 工具与 scope 隔离。
+
+## 状态
+
+阶段二首版：引擎与三栏客户端已通，真实语料（35 万字符小说）检索与引用验证通过。待办：Windows 真机验证、打包、全文直读双模式、对话持久化。详见 `docs/HANDOFF.md`。

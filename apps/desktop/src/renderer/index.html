@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>local-kb</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<aside id="sources-pane">
+  <header>
+    <h1>local-kb</h1>
+    <button id="pick-notebook">选择笔记本目录</button>
+    <button id="rescan">重新扫描</button>
+    <button id="gen-insights">生成摘要与建议问题</button>
+    <button id="open-settings">模型设置</button>
+  </header>
+  <p id="notebook-path" class="muted">尚未选择目录</p>
+  <p id="scan-status" class="muted"></p>
+  <h2>来源（勾选参与回答）</h2>
+  <ul id="source-list"></ul>
+</aside>
+
+<main id="chat-pane">
+  <div id="messages"></div>
+  <form id="ask-form">
+    <textarea id="question" rows="3" placeholder="向选中的资料提问…（Enter 发送，Shift+Enter 换行）"></textarea>
+    <button type="submit" id="ask-button">提问</button>
+  </form>
+</main>
+
+<aside id="drawer-pane">
+  <header><h2>原文</h2><button id="close-drawer">关闭</button></header>
+  <p id="drawer-meta" class="muted">点击回答中的引用编号查看原文片段。</p>
+  <div id="drawer-body"></div>
+</aside>
+
+<dialog id="settings-dialog">
+  <form method="dialog" id="settings-form">
+    <h2>模型设置</h2>
+    <label>API Base URL<input name="baseUrl"></label>
+    <label>Embedding 模型<input name="embedModel"></label>
+    <label>Rerank 模型（留空关闭）<input name="rerankModel"></label>
+    <label>Chat 模型<input name="chatModel"></label>
+    <label>API Key（留空保持不变）<input name="apiKey" type="password" autocomplete="off"></label>
+    <label class="check"><input name="cloudConsent" type="checkbox"> 允许把本地文本发送到云端做 embedding</label>
+    <p id="settings-note" class="muted"></p>
+    <menu>
+      <button value="cancel" formnovalidate>取消</button>
+      <button id="save-settings" value="save">保存并重新扫描</button>
+    </menu>
+  </form>
+</dialog>
+
+<script src="app.js"></script>
+</body>
+</html>

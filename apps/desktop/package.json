@@ -1,0 +1,14 @@
+{
+  "name": "@kb/desktop",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "src/main.mjs",
+  "scripts": {
+    "start": "electron .",
+    "check-runtime": "electron --version"
+  },
+  "dependencies": {
+    "electron": "^45.8.3"
+  }
+}

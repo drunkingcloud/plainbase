@@ -1,0 +1,41 @@
+# HANDOFF
+
+## 项目是什么
+
+Windows 本地极简 RAG 知识库（仅 txt/md），全栈 TypeScript + Electron、pnpm Monorepo、一库三入口，文本对话体验对标 Gemini Notebook 的源锚定。入口说明见 `PROJECT.md`，设计决策与修正见 `docs/design-decisions.md`。
+
+## 硬性要求
+
+见 `PROJECT.md` 硬性要求速记。阶段门禁：阶段 0 Spike + 30 题评测未达红线（细节召回 ≥85%、引用准确率 ≥90%、拒答 6/6），不进阶段二界面。
+
+## 当前进度（2026-12-29）
+
+- 已建项目骨架：`packages/core`（tokenizer / vector-math / encoding / types）、`apps/cli/scripts/spike` 三个 Spike 脚本、`eval` 评测集模板。
+- Spike 1/2 已在 Juno VM（Linux，Node v24.22.1）用合成样本跑通，结果在 `output/spike-results-2026-12-29.md`：FTS5 可用、GBK 解码正确、bigram 召回成立、2 万切片全量余弦约 28–42 ms。
+- Spike 3 已用硅基流动 API 实测（合成样本）：Qwen3-Reranker-0.6B 分离度明显优于 bge-reranker-v2-m3；Qwen3-Embedding-0.6B 带 query 前缀会整体压低分数、阈值须分配置校准；chat 小模型有引用格式漂移（[N1]），前端解析必须容错。详见 output 结果文件。API Key 已存入 Muse Secure Vault（custom.siliconflow 连接），不在项目文件内。
+- 合成语料端到端检索已跑通（16 切片、3 题）：Qwen3-Embedding-0.6B + FTS5 bigram + RRF + Qwen3-Reranker-0.6B + Qwen2.5-7B，细节/跨文档/拒答三题全对，引用校验有效；无答案时重排全场约 0，可作拒答信号。报告在 output/e2e-synthetic-2026-12-29.md，脚本 apps/cli/scripts/spike/e2e_synthetic.py。
+- 阶段一核心已落地并离线测试通过（2026-12-29，Li 选定进阶段一）：chunker（标题感知、精确行号）、SQLite schema（notebooks/files/chunks/FTS5/embeddings/conversations/messages/citations）、providers（OpenAI 兼容 + Ollama，Key 经 secretResolver 注入）、混合检索（向量+FTS RRF+可选重排+邻片扩展，无模型时退化纯 FTS）、ingestion（.kbignore、编码探测、哈希增量、云端同意门禁）、4 个 MCP 工具（scope 构造时锁死、参数不接受 scope）、CLI（scan/search/--mcp stdio 最小 JSON-RPC）。测试 apps/cli/scripts/test/test-core.mjs 全过；CLI scan/search/MCP 三入口冒烟通过（纯 FTS 模式）。core 只用 erasable TypeScript 语法，Node 24 可直接跑 .ts（参数属性等不可擦除语法禁用）。
+- 真实语料首测（2026-12-29，Li 提供 epub 小说 Laughable Loves）：提取 7 个故事文件 35 万字符，501 切片，嵌入 78,787 tokens 约 41 秒。7 题（细节英文/中文跨语言/跨篇综合/无答案）检索 Top 命中全部落在正确故事，中文问英文文本跨语言成立。暴露 chat 小模型问题：引用格式漂移（[N]1、[N]）、一题检索正确却误拒答、跨篇题答错语言；无答案题重排最高分仍达 0.72，修正此前合成样本观察——重排分数不能单独作拒答信号。报告 output/epub-test/report.md，语料与库在 output/epub-test/（含版权文本，不外发）。
+- 同 7 题换 Qwen3-32B 对话模型重跑（检索复用）：引用格式全部规范、搭车游戏误拒答消失、回答明显更丰满、拒答仍正确；但英文问题仍有两题用中文答（语言跟随不稳，疑与中文拒答话术在系统提示词中有关，待提示词调优验证）；总耗时约 4 分钟 vs 7B 的约半分钟量级，思考型模型延迟是代价。报告 output/epub-test/report-qwen3-32b.md。
+- 阶段二 Electron 客户端首版已落地（2026-12-30，Li 选定进阶段二）：Electron 45.8.3 实测内置 Node v24.24.0 且 ENABLE_FTS5 可用（版本门禁通过）。apps/desktop 三栏界面（来源勾选/流式对话/原文抽屉），主进程进程内直调 core，CitationRegistry 统一编号、引用容错解析（[N1] 等漂移）、点击引用跳原文高亮命中片；模型设置页三槽位可配，Key 开发期经 safeStorage 加密落盘；默认搭配硅基流动 Qwen3-Embedding-0.6B + Qwen3-Reranker-0.6B + Qwen3-32B。core 新增 chat.ts（源锚定提示词/注册表/流式对话）。无头冒烟：xvfb 下启动 15 秒无 JS 错误（仅 dbus 噪声）。尚未在 Windows 真机运行验证。
+- Notebook 体验闭环已补（2026-12-30）：来源摘要 + 建议问题生成（core insights.ts，JSON 容错解析，写回 files.summary/suggested_questions，左栏展示、点问题直接提问）、回答存为笔记（notes/ 下 .md 含引用定位，索引标记 is_ai_note 且默认不勾选）。离线测试通过；真实 API 用 Qwen2.5-7B 对小说第一章生成摘要实测 JSON 格式成立（小模型摘要细节有误，正式档用强模型）。
+- 尚未做：30 题正式评测、Windows 凭据管理器（keyring）接线与打包、官方 MCP SDK 替换手写传输层、全文直读双模式路由、对话持久化接线、Windows 真机验证。pnpm 未在 VM 安装（desktop 用 npm 装了 electron）。
+
+## 下一步
+
+1. Li 在 Windows 上用真实 50–100 篇 md/txt 跑 Spike 1（脚本支持传语料目录），确认编码与召回；同时准备 30 题评测集。
+2. 配置 embedding/rerank（硅基流动或 Ollama）跑 Spike 3，记录分数分布与前缀效果。
+3. 两项达标后进阶段一：chunker + schema + 混合检索 + 4 个 MCP 工具 + `kb scan` / `kb --mcp`。
+
+## 文件地图
+
+- `PROJECT.md` 入口与硬性要求
+- `docs/design-decisions.md` 已定版决策与两处修正（node:sqlite 版本门禁、keyring 原生模块打包）
+- `packages/core/src/` 核心引擎（阶段一在此扩充 db/ingestion/providers/retrieval/mcp）
+- `apps/cli/scripts/spike/` Spike 1–3 与 run-all
+- `eval/eval-dataset.template.json` 评测集模板
+- `output/spike-results-2026-12-29.md` 首轮 Spike 结果
+
+## 一键接续提示词
+
+请接续 ~/workspace/projects/local-kb 项目：先读 PROJECT.md 与 docs/HANDOFF.md、docs/design-decisions.md，按阶段门禁推进，不要跳过 Spike 与评测直接写界面。

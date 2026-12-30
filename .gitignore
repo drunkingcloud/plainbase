@@ -1,0 +1,10 @@
+node_modules/
+*.db
+*.db-wal
+*.db-shm
+.env
+__pycache__/
+*.pyc
+# 版权文本与测试语料不入库
+output/epub-test/corpus/
+output/epub-test/kb.db

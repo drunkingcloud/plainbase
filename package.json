@@ -1,0 +1,12 @@
+{
+  "engines": {
+    "node": ">=24"
+  },
+  "name": "plainbase",
+  "private": true,
+  "scripts": {
+    "spike": "node apps/cli/scripts/spike/run-all.mjs"
+  },
+  "type": "module",
+  "version": "0.0.1"
+}

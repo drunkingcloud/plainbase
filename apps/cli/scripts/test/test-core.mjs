@@ -1,0 +1,100 @@
+// 核心引擎离线测试：假嵌入（bigram 哈希向量），不联网、不花钱。
+// 运行: node apps/cli/scripts/test/test-core.mjs
+import assert from "node:assert";
+import { mkdtempSync, writeFileSync, mkdirSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  KnowledgeBase, scanNotebook, KnowledgeTools, chunkText, tokenize,
+} from "../../../../packages/core/src/index.ts";
+
+const DIM = 256;
+async function fakeEmbed(texts) {
+  return texts.map((text) => {
+    const vec = new Float32Array(DIM);
+    for (const tok of tokenize(text)) {
+      let h = 0;
+      for (const ch of tok) h = (h * 31 + ch.codePointAt(0)) >>> 0;
+      vec[h % DIM] += 1;
+    }
+    return vec;
+  });
+}
+
+const root = mkdtempSync(join(tmpdir(), "kb-corpus-"));
+writeFileSync(join(root, "架构.md"), "# 架构\n\n## 混合检索\n\n混合检索由向量召回与 BM25 关键词检索两路组成，融合后用重排模型精排。\n\n## 存储\n\n知识库使用单个 SQLite 文件，FTS5 加中文 bigram 预分词。\n");
+writeFileSync(join(root, "生活.txt"), "红烧肉小火慢炖四十分钟，冰糖炒糖色是关键。\n\n京都旅行建议住四条河原町。\n");
+// GBK 编码文件（"本地知识库" 的 GBK 字节）
+writeFileSync(join(root, "旧笔记.txt"), Buffer.from([0xb1, 0xbe, 0xb5, 0xd8, 0xd6, 0xaa, 0xca, 0xb6, 0xbf, 0xe2, 0x0a]));
+writeFileSync(join(root, "秘密.md"), "# 秘密\n\n这份文件被 .kbignore 排除，不应进入索引。\n");
+writeFileSync(join(root, ".kbignore"), "秘密.md\n");
+mkdirSync(join(root, "子目录"));
+writeFileSync(join(root, "子目录", "深层.md"), "# 深层\n\n子目录里的文件也应被扫描，讲的是引用快照与哈希校验。\n");
+
+const kb = new KnowledgeBase(":memory:");
+assert.equal(kb.assertFts5(), true, "FTS5 必须可用");
+kb.upsertNotebook("nb1", "测试库", root);
+
+// 云端 embedding 未同意 -> 拒绝
+await assert.rejects(
+  scanNotebook({ kb, notebookId: "nb1", rootPath: root, embed: fakeEmbed, embeddingProfileId: "fake", embeddingIsLocal: false }),
+  /显式同意/,
+  "未同意时必须拒绝云端索引",
+);
+kb.setCloudIndexingConsent("nb1", true);
+
+const result = await scanNotebook({ kb, notebookId: "nb1", rootPath: root, embed: fakeEmbed, embeddingProfileId: "fake", embeddingIsLocal: false });
+assert.equal(result.indexed.length, 4, `应索引 4 个文件，实际 ${result.indexed}`);
+assert.equal(result.skipped.length, 1, ".kbignore 应排除 1 个文件");
+assert.ok(result.embeddedChunks >= 4, "应嵌入全部切片");
+
+// 增量：再扫一次全部 unchanged
+const again = await scanNotebook({ kb, notebookId: "nb1", rootPath: root, embed: fakeEmbed, embeddingProfileId: "fake", embeddingIsLocal: false });
+assert.equal(again.indexed.length, 0, "哈希未变不应重索引");
+assert.equal(again.unchanged.length, 4);
+
+// chunker 行号与标题路径
+const chunks = chunkText("# 一级\n\n段落甲。\n\n## 二级\n\n段落乙。\n");
+assert.equal(chunks[0].heading, "一级");
+assert.equal(chunks[1].heading, "一级 > 二级");
+assert.equal(chunks[1].startLine, 7);
+
+const tools = new KnowledgeTools(
+  { kb, embeddingProfileId: "fake", embed: fakeEmbed, rerank: null },
+  { notebookId: "nb1" },
+);
+
+const sources = await tools.call("list_sources", {});
+assert.ok(sources.content[0].text.includes("架构.md"));
+assert.ok(!sources.content[0].text.includes("秘密.md"), "被忽略文件不应出现在来源列表");
+
+const outline = await tools.call("get_outline", {});
+assert.ok(outline.content[0].text.includes("混合检索"));
+
+const search = await tools.call("search_knowledge", { query: "混合检索怎么融合重排", top_k: 3 });
+assert.ok(search.structuredContent.locators.length > 0, "检索应有结果");
+assert.equal(search.structuredContent.locators[0].file, "架构.md", "第一名应是架构.md");
+assert.ok(search.structuredContent.locators[0].startLine >= 1);
+assert.ok(search.structuredContent.locators[0].fileSha256.length === 64);
+
+const gbkSearch = await tools.call("search_knowledge", { query: "本地知识库", top_k: 3 });
+assert.ok(gbkSearch.structuredContent.locators.some((l) => l.file === "旧笔记.txt"), "GBK 文件应可被检索");
+
+const topId = search.structuredContent.locators[0].chunkId;
+const read = await tools.call("read_source", { chunk_id: topId, neighbor_radius: 1 });
+assert.ok(read.structuredContent.locators.length >= 1);
+
+// scope 隔离：只允许生活.txt 时，架构内容不可见
+const files = kb.listFiles({ notebookId: "nb1" });
+const lifeId = files.find((f) => f.relPath === "生活.txt").id;
+const scopedTools = new KnowledgeTools(
+  { kb, embeddingProfileId: "fake", embed: fakeEmbed, rerank: null },
+  { notebookId: "nb1", allowedFileIds: [lifeId] },
+);
+const scopedSearch = await scopedTools.call("search_knowledge", { query: "混合检索 SQLite", top_k: 5 });
+assert.ok(scopedSearch.structuredContent.locators.every((l) => l.file === "生活.txt"), "scope 外文件不得出现");
+const scopedRead = await scopedTools.call("read_source", { chunk_id: topId });
+assert.equal(scopedRead.isError, true, "scope 外 chunk 读取必须拒绝");
+
+kb.close();
+console.log("全部测试通过: FTS5 / 同意门禁 / .kbignore / GBK / 增量 / chunker 行号 / 4 工具 / scope 隔离");
