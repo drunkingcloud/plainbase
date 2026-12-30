@@ -9,4 +9,5 @@ export * from "./retrieval.ts";
 export * from "./ingestion.ts";
 export * from "./tools.ts";
 export * from "./chat.ts";
+export * from "./agent.ts";
 export * from "./insights.ts";

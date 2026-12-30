@@ -56,7 +56,7 @@ const SYSTEM_PROMPT = [
   "5. STYLE: Paraphrase concisely instead of copying large verbatim blocks.",
 ].join("\n");
 
-function sanitizeHistory(
+export function sanitizeHistory(
   history: { role: "user" | "assistant"; content: string }[],
 ): { role: "user" | "assistant"; content: string }[] {
   return history.map((msg) => {

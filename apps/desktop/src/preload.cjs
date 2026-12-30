@@ -28,6 +28,11 @@ contextBridge.exposeInMainWorld("kb", {
     ipcRenderer.on("chat:reasoning", handler);
     return () => ipcRenderer.removeListener("chat:reasoning", handler);
   },
+  onChatStep: (cb) => {
+    const handler = (_e, payload) => cb(payload);
+    ipcRenderer.on("chat:step", handler);
+    return () => ipcRenderer.removeListener("chat:step", handler);
+  },
   onScanProgress: (cb) => ipcRenderer.on("scan:progress", (_e, progress) => cb(progress)),
   onScanError: (cb) => ipcRenderer.on("scan:error", (_e, message) => cb(message)),
   getUpdateState: () => ipcRenderer.invoke("update:state"),

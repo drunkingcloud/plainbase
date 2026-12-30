@@ -301,6 +301,28 @@ export class KnowledgeBase {
     return out;
   }
 
+  // 只读辅助：按文件返回全部切片（seq 升序），用于无标题长文本生成虚拟导航锚点。
+  listFileChunks(scope: Scope, fileId: number): SourceLocator[] {
+    if (!this.listFiles(scope).some((f) => f.id === fileId)) return [];
+    const rows = this.db.prepare("SELECT id FROM chunks WHERE file_id = ? ORDER BY seq").all(fileId) as { id: number }[];
+    return rows.map((r) => this.locator(r.id)).filter((x): x is SourceLocator => x !== null);
+  }
+
+  // 只读辅助：文件在 scope 内时返回全部切片的导航元数据（行号 + 首行预览），
+  // 供无标题长文生成虚拟导航锚点使用；scope 外文件返回 null。
+  chunkDigest(scope: Scope, fileId: number): { chunkId: number; startLine: number; endLine: number; preview: string }[] | null {
+    if (!this.listFiles(scope).some((f) => f.id === fileId)) return null;
+    const rows = this.db.prepare(
+      "SELECT id, start_line, end_line, substr(text, 1, 120) AS head FROM chunks WHERE file_id = ? ORDER BY seq",
+    ).all(fileId) as Record<string, unknown>[];
+    return rows.map((r) => ({
+      chunkId: Number(r.id),
+      startLine: Number(r.start_line),
+      endLine: Number(r.end_line),
+      preview: String(r.head).split("\n")[0].slice(0, 30),
+    }));
+  }
+
   private scopeFileIds(scope: Scope): number[] {
     return this.listFiles(scope).map((f) => f.id);
   }

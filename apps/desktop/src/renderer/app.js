@@ -75,8 +75,11 @@ function modeLabel(mode, estimatedTokens, threshold, checkedCount) {
   if (mode === "none") return "未勾选来源";
   if (mode === "full-read") return `全文直读（约 ${estimatedTokens} / ${threshold} tokens）`;
   const countPart = typeof checkedCount === "number" ? `已选 ${checkedCount} 篇 · ` : "";
+  if (mode === "agentic") return `多步翻书（${countPart}上限 ${threshold} tokens）`;
   return `混合检索（${countPart}上限 ${threshold} tokens）`;
 }
+
+const MODE_TAGS = { "full-read": "全文直读", agentic: "多步翻书", retrieval: "混合检索" };
 
 function syncAskButtonState() {
   const askBtn = $("ask-button");
@@ -167,7 +170,7 @@ function appendMessage(role, content, citations, mode, questionText) {
     if (mode) {
       const tag = document.createElement("div");
       tag.className = "mode-tag";
-      tag.textContent = mode === "full-read" ? "全文直读" : "混合检索";
+      tag.textContent = MODE_TAGS[mode] ?? "混合检索";
       el.appendChild(tag);
     }
     const citationsByNo = new Map((citations ?? []).map((c) => [c.displayNo, c]));
@@ -535,17 +538,61 @@ $("ask-form").addEventListener("submit", async (event) => {
   streamingReasoningPre = reasoningPre;
   streamingCitations = new Map();
 
+  let stepsBox = null;
+  let stepsSummary = null;
+  let stepsList = null;
+  let stepCount = 0;
+  const addStep = (step) => {
+    if (!step) return;
+    if (!stepsBox) {
+      stepsBox = document.createElement("details");
+      stepsBox.className = "agent-steps";
+      stepsBox.open = true;
+      stepsSummary = document.createElement("summary");
+      stepsSummary.textContent = "翻书轨迹（0 步）· 正在…";
+      stepsList = document.createElement("ul");
+      stepsList.className = "agent-steps-list";
+      stepsBox.appendChild(stepsSummary);
+      stepsBox.appendChild(stepsList);
+      answerEl.insertBefore(stepsBox, answerEl.firstChild);
+    }
+    stepCount += 1;
+    const item = document.createElement("li");
+    const no = step.step ?? stepCount;
+    const text = step.summary || step.tool || "执行工具";
+    item.textContent = `${no}. ${text}`;
+    stepsList.appendChild(item);
+    stepsSummary.textContent = `翻书轨迹（${stepCount} 步）· 正在…`;
+  };
+  const finalizeSteps = () => {
+    if (!stepsBox) return;
+    stepsBox.open = false;
+    stepsSummary.textContent = `翻书轨迹（${stepCount} 步）`;
+  };
+  const unsubscribeStep = window.kb.onChatStep?.((payload) => {
+    const step = payload && typeof payload === "object" && "step" in payload && "requestId" in payload
+      ? (payload.requestId === requestId ? payload.step : null)
+      : payload;
+    if (!step || requestId !== currentRequestId) return;
+    if (stageEl.isConnected) stageEl.textContent = "翻书中…";
+    addStep(step);
+    $("messages").scrollTop = $("messages").scrollHeight;
+  });
+
   try {
     const result = await window.kb.ask(question, allowedFileIds, conversationId, requestId);
     if (requestId !== currentRequestId) return;
     $("question").value = "";
     conversationId = result.conversationId;
     streamingCitations = new Map(result.citations.map((c) => [c.displayNo, c]));
+    if (Array.isArray(result.steps) && result.steps.length && !stepsBox) {
+      result.steps.forEach(addStep);
+    }
     stageEl.remove();
     const tag = document.createElement("div");
     tag.className = "mode-tag";
     tag.textContent = modeLabel(result.mode, result.estimatedTokens, result.threshold, allowedFileIds.length);
-    answerEl.insertBefore(tag, reasoningBox);
+    answerEl.insertBefore(tag, answerEl.firstChild);
     renderAnswer(bodyEl, result.answer, streamingCitations);
     const citedOnly = result.citations.filter((c) => (result.citedNumbers ?? []).includes(c.displayNo));
     appendMessageActions(answerEl, question, result.answer, citedOnly, streamingCitations);
@@ -565,6 +612,8 @@ $("ask-form").addEventListener("submit", async (event) => {
       answerEl.textContent = msg;
     }
   } finally {
+    finalizeSteps();
+    unsubscribeStep?.();
     if (requestId === currentRequestId) {
       currentRequestId = null;
       streamingEl = null;

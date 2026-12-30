@@ -1,13 +1,16 @@
 // 核心引擎离线测试：假嵌入（bigram 哈希向量），不联网、不花钱。
 // 运行: node apps/cli/scripts/test/test-core.mjs
 import assert from "node:assert";
+import { createServer } from "node:http";
+import http from "node:http";
 import { mkdtempSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   KnowledgeBase, scanNotebook, KnowledgeTools, chunkText, tokenize,
   CitationRegistry, estimateTokens, estimateFullReadTokens, decideChatMode,
-  buildFullReadMessages, parseCitationNumbers, hybridSearch,
+  buildFullReadMessages, parseCitationNumbers, hybridSearch, hybridSearchDetailed,
+  runAgenticChat,
 } from "../../../../packages/core/src/index.ts";
 
 const DIM = 256;
@@ -246,6 +249,193 @@ const thirdScan = await scanNotebook({
 });
 assert.equal(thirdScan.embeddedChunks, 0, "向量补齐后再次扫描应跳过");
 backfillKb.close();
+
+// ---- 泛用长文本增强与多步翻书引擎离线回归 ----
+function startMockServer(handler) {
+  return new Promise((resolve) => {
+    const requests = [];
+    const server = http.createServer((req, res) => {
+      let raw = "";
+      req.setEncoding("utf8");
+      req.on("data", (chunk) => { raw += chunk; });
+      req.on("end", () => {
+        let body = {};
+        try { body = JSON.parse(raw); } catch { body = {}; }
+        requests.push({ url: req.url, body, raw });
+        handler(body, res, requests.length);
+      });
+    });
+    server.listen(0, "127.0.0.1", () => {
+      const addr = server.address();
+      resolve({
+        baseUrl: `http://127.0.0.1:${addr.port}`,
+        requests,
+        close: () => new Promise((done) => {
+          server.close(() => done());
+          server.closeAllConnections?.();
+        }),
+      });
+    });
+  });
+}
+
+const longParagraphs = Array.from({ length: 30 }, (_, i) => {
+  const label = `第${i + 1}段长河`;
+  return label + "川".repeat(900 - label.length);
+});
+const longText = longParagraphs.join("\n\n");
+const longBookChunks = chunkText(longText);
+assert.equal(longBookChunks.length, 30, "无标题长文应切成 30 片");
+kb.upsertNotebook("nb-long", "长文测试", join(root, "long-corpus"));
+const longFileIds = kb.indexFile("nb-long", "长河.txt", "long-sha", "utf-8", longBookChunks);
+assert.equal(longFileIds.length, 30);
+const longDeps = { kb, embeddingProfileId: "fake", embed: fakeEmbed, rerank: null };
+const longScope = { notebookId: "nb-long" };
+
+// 1. 单文件 30 切片：位置分桶均衡，命中覆盖前/中/后段，并返回命中分布提示
+const detailed = await hybridSearchDetailed(longDeps, longScope, "长河", { topK: 8, diversity: true });
+assert.equal(detailed.locators.length, 8);
+assert.ok(detailed.totalCandidates > 8, "候选数应大于 topK");
+assert.ok(detailed.distribution.startsWith("命中分布:"), `应生成命中分布: ${detailed.distribution}`);
+const longHitLines = detailed.locators.map((l) => l.startLine).sort((a, b) => a - b);
+assert.ok(longHitLines[0] <= 15, `命中应覆盖前段，实际 ${longHitLines}`);
+assert.ok(longHitLines.at(-1) >= 45, `命中应覆盖后段，实际 ${longHitLines}`);
+assert.ok(longHitLines.some((line) => line >= 20 && line <= 40), `命中应覆盖中段，实际 ${longHitLines}`);
+const longTools = new KnowledgeTools(longDeps, longScope);
+const longSearch = await longTools.call("search_knowledge", { query: "长河", top_k: 8 });
+assert.ok(longSearch.content[0].text.includes("命中分布:"), "search_knowledge 文本末尾应追加分布提示");
+assert.ok(longSearch.structuredContent.distribution.startsWith("命中分布:"));
+assert.ok(Array.isArray(longSearch.structuredContent.locators));
+
+// 2. 无标题长文件 >20 切片：get_outline 自动生成 10~16 个虚拟导航锚点
+const virtualOutline = await longTools.call("get_outline", {});
+const anchorItems = virtualOutline.structuredContent.outline;
+assert.ok(Array.isArray(anchorItems), "structuredContent.outline 必须存在");
+assert.ok(anchorItems.length >= 10 && anchorItems.length <= 16, `虚拟锚点数应为 10~16，实际 ${anchorItems.length}`);
+assert.equal(anchorItems[0].startLine, 1, "首个锚点应从首行开始");
+assert.equal(anchorItems.at(-1).endLine, longBookChunks.at(-1).endLine, "末个锚点应覆盖到文件末行");
+for (const anchor of anchorItems) {
+  assert.equal(anchor.virtual, true);
+  assert.ok(Number.isInteger(anchor.chunkId), "锚点应包含起始 chunk_id");
+  assert.ok(anchor.startLine <= anchor.endLine, "锚点应包含合法行号区间");
+  assert.ok(typeof anchor.preview === "string" && anchor.preview.length > 0 && anchor.preview.length <= 30, "锚点应含首行前 30 字预览");
+  assert.ok(virtualOutline.content[0].text.includes(`[chunk_id=${anchor.chunkId}]`));
+  assert.ok(virtualOutline.content[0].text.includes(`L${anchor.startLine}-L${anchor.endLine}`));
+}
+
+// 3. runAgenticChat 正常多轮：get_outline -> read_source -> 带 [1] 引用的最终回答
+const firstLongChunkId = kb.listChunks(longScope)[0].chunkId;
+const normalMock = await startMockServer((body, res) => {
+  const toolMsgCount = (body.messages ?? []).filter((m) => m.role === "tool").length;
+  res.writeHead(200, { "content-type": "application/json" });
+  if (toolMsgCount === 0) {
+    res.end(JSON.stringify({
+      choices: [{
+        message: {
+          role: "assistant",
+          content: null,
+          tool_calls: [{ id: "call_outline", type: "function", function: { name: "get_outline", arguments: "{}" } }],
+        },
+      }],
+    }));
+  } else if (toolMsgCount === 1) {
+    res.end(JSON.stringify({
+      choices: [{
+        message: {
+          role: "assistant",
+          content: null,
+          tool_calls: [{
+            id: "call_read", type: "function",
+            function: { name: "read_source", arguments: JSON.stringify({ chunk_id: firstLongChunkId, neighbor_radius: 1 }) },
+          }],
+        },
+      }],
+    }));
+  } else {
+    res.end(JSON.stringify({
+      choices: [{
+        message: {
+          role: "assistant",
+          reasoning_content: "先看目录，再精读原文。",
+          content: "根据原文，长河的第一段就在开头[1]。",
+        },
+      }],
+    }));
+  }
+});
+const agentRegistry = new CitationRegistry();
+const agentTokens = [];
+const agentReasoning = [];
+const agentSeenSteps = [];
+const agentResult = await runAgenticChat({
+  profile: { baseUrl: normalMock.baseUrl, model: "mock-model", secretRef: "mock-secret" },
+  resolveSecret: async () => "sk-mock-agent-secret",
+  tools: longTools,
+  question: "这部长文讲了什么？",
+  citations: agentRegistry,
+  onToken: (token) => agentTokens.push(token),
+  onReasoning: (token) => agentReasoning.push(token),
+  onStep: (step) => agentSeenSteps.push(step),
+  fallbackSearch: async () => [],
+});
+await normalMock.close();
+assert.equal(agentResult.mode, "agentic");
+assert.equal(agentResult.steps.length, 2, "应上报两步工具进度");
+assert.deepEqual(agentResult.steps.map((s) => s.tool), ["get_outline", "read_source"]);
+assert.equal(agentSeenSteps.length, 2);
+assert.ok(agentResult.steps[0].summary.includes("目录"));
+assert.ok(agentResult.steps[1].summary.includes(`#${firstLongChunkId}`));
+assert.ok(agentRegistry.all().length >= 1, "read_source 的 locators 必须立即注册");
+assert.ok(agentResult.answer.includes("[1]"));
+assert.deepEqual(parseCitationNumbers(agentResult.answer, agentRegistry.all().length), [1], "引用应解析到 [1]");
+assert.ok(agentTokens.join("").includes("根据原文"));
+assert.ok(agentReasoning.join("").includes("先看目录"));
+assert.ok(!JSON.stringify(agentResult).includes("sk-mock-agent-secret"), "返回值不得暴露 API Key");
+assert.equal(normalMock.requests.length, 3);
+assert.ok(Array.isArray(normalMock.requests[0].body.tools), "带工具请求应包含 tools 数组");
+assert.equal(normalMock.requests[0].body.tools[0].type, "function");
+assert.equal(normalMock.requests[0].body.stream, false);
+const formattedReadTool = normalMock.requests[2].body.messages
+  .filter((m) => m.role === "tool")
+  .find((m) => m.content.includes("[1] 文件: 长河.txt"));
+assert.ok(formattedReadTool, "role=tool 消息应格式化为 [displayNo] 文件 ... | 行号 ...");
+assert.ok(formattedReadTool.content.includes("行号: L"));
+
+// 4. 不支持 tool calling 自动降级：400 -> fallbackSearch -> streamChat SSE
+const fallbackMock = await startMockServer((body, res) => {
+  if (Array.isArray(body.tools)) {
+    res.writeHead(400, { "content-type": "text/plain" });
+    res.end("tools not supported");
+    return;
+  }
+  res.writeHead(200, { "content-type": "text/event-stream" });
+  res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: "降级" } }] })}\n\n`);
+  res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: "回答" } }] })}\n\n`);
+  res.write("data: [DONE]\n\n");
+  res.end();
+});
+const fallbackRegistry = new CitationRegistry();
+const fallbackTokens = [];
+const fallbackResult = await runAgenticChat({
+  profile: { baseUrl: fallbackMock.baseUrl, model: "mock-model" },
+  resolveSecret: async () => undefined,
+  tools: longTools,
+  question: "长河是什么？",
+  citations: fallbackRegistry,
+  onToken: (token) => fallbackTokens.push(token),
+  fallbackSearch: async () => kb.listChunks(longScope).slice(0, 2),
+});
+await fallbackMock.close();
+assert.equal(fallbackResult.mode, "retrieval");
+assert.equal(fallbackResult.steps.length, 0);
+assert.ok(fallbackResult.fallbackReason?.includes("400"), "fallbackReason 应保留可读的降级原因");
+assert.equal(fallbackResult.answer, "降级回答");
+assert.equal(fallbackTokens.join(""), "降级回答");
+assert.equal(fallbackRegistry.all().length, 2, "降级检索结果应注册为引用");
+assert.equal(fallbackMock.requests.length, 2);
+assert.ok(!Array.isArray(fallbackMock.requests[1].body.tools), "降级流式请求不应带 tools");
+const fallbackPrompt = fallbackMock.requests[1].body.messages.at(-1).content;
+assert.ok(fallbackPrompt.includes("[1] 文件: 长河.txt"), "降级问答应使用带编号的源片段");
 
 kb.close();
 console.log("全部测试通过: FTS5 / 同意门禁 / .kbignore / GBK / 增量 / chunker 行号 / 4 工具 / scope 隔离 / 双模式路由 / 全文拼装 / 对话持久化 / 回归用例");

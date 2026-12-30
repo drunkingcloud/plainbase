@@ -20,6 +20,7 @@ const {
   CitationRegistry, buildGroundedMessages, buildFullReadMessages,
   estimateFullReadTokens, decideChatMode, decodeText, normalizeNewlines,
   parseCitationNumbers, streamChat, generateInsight, saveAnswerAsNote,
+  KnowledgeTools, runAgenticChat,
 } = await import(pathToFileURL(coreEntry).href);
 
 const DEFAULT_CONFIG = {
@@ -174,7 +175,7 @@ function planChatMode(scope) {
   const files = kb.listFiles(scope);
   const totalChars = files.reduce((s, f) => s + f.charCount, 0);
   if (!files.length || threshold <= 0 || totalChars > threshold * 4) {
-    return { mode: "retrieval", estimatedTokens: null, threshold, fullReadFiles: null };
+    return { mode: "agentic", estimatedTokens: null, threshold, fullReadFiles: null };
   }
   const chunks = kb.listChunks(scope);
   const chunksByFile = new Map();
@@ -189,10 +190,10 @@ function planChatMode(scope) {
     try {
       bytes = readFileSync(join(config.notebookPath, file.relPath));
     } catch {
-      return { mode: "retrieval", estimatedTokens: null, threshold, fullReadFiles: null, reason: "来源文件读取失败" };
+      return { mode: "agentic", estimatedTokens: null, threshold, fullReadFiles: null, reason: "来源文件读取失败" };
     }
     if (createHash("sha256").update(bytes).digest("hex") !== file.sha256) {
-      return { mode: "retrieval", estimatedTokens: null, threshold, fullReadFiles: null, reason: "来源文件已变更，请重新扫描" };
+      return { mode: "agentic", estimatedTokens: null, threshold, fullReadFiles: null, reason: "来源文件已变更，请重新扫描" };
     }
     fullReadFiles.push({
       relPath: file.relPath,
@@ -201,7 +202,7 @@ function planChatMode(scope) {
     });
   }
   const estimatedTokens = estimateFullReadTokens(fullReadFiles);
-  const mode = decideChatMode(estimatedTokens, threshold);
+  const mode = decideChatMode(estimatedTokens, threshold) === "full-read" ? "full-read" : "agentic";
   return { mode, estimatedTokens, threshold, fullReadFiles: mode === "full-read" ? fullReadFiles : null };
 }
 
@@ -356,42 +357,67 @@ function registerIpc() {
       const scope = { notebookId: notebookId(), allowedFileIds };
       const plan = planChatMode(scope);
       const registry = new CitationRegistry();
-      let citations;
-      let messages;
       // 历史从库里取最近 3 轮，与渲染层状态解耦，重启后追问仍有上下文
       const existing = conversationId ? kb.getConversation(conversationId) : null;
       const history = (existing?.messages ?? []).slice(-6).map((m) => ({ role: m.role, content: m.content }));
+      const profile = { baseUrl: config.baseUrl, model: config.chatModel, secretRef: "main" };
+      const onToken = (token) => event.sender.send("chat:token", { requestId, token });
+      const onReasoning = (token) => event.sender.send("chat:reasoning", { requestId, token });
+      let answer;
+      let mode;
+      let steps = [];
+      let reason = plan.reason ?? null;
       if (plan.mode === "full-read") {
-        citations = registry.register(plan.fullReadFiles.flatMap((f) => f.chunks));
-        messages = buildFullReadMessages(citations, plan.fullReadFiles, question, history);
+        const citations = registry.register(plan.fullReadFiles.flatMap((f) => f.chunks));
+        const messages = buildFullReadMessages(citations, plan.fullReadFiles, question, history);
+        answer = await streamChat(
+          profile,
+          deps.resolveSecret,
+          messages,
+          onToken,
+          { signal: controller.signal, onReasoning },
+        );
+        mode = plan.mode;
       } else {
-        const hits = await hybridSearch(deps, scope, question, { topK: 8, neighborRadius: 1 });
-        citations = registry.register(hits);
-        messages = buildGroundedMessages(citations, question, history);
-      }
-      const answer = await streamChat(
-        { baseUrl: config.baseUrl, model: config.chatModel, secretRef: "main" },
-        deps.resolveSecret,
-        messages,
-        (token) => event.sender.send("chat:token", { requestId, token }),
-        {
+        const tools = new KnowledgeTools(deps, scope);
+        const result = await runAgenticChat({
+          profile,
+          resolveSecret: deps.resolveSecret,
+          tools,
+          question,
+          history,
+          citations: registry,
+          onToken,
+          onReasoning,
+          onStep: (step) => event.sender.send("chat:step", { requestId, step }),
           signal: controller.signal,
-          onReasoning: (token) => event.sender.send("chat:reasoning", { requestId, token }),
-        },
-      );
+          maxSteps: 4,
+          maxToolChars: 24000,
+          fallbackSearch: () => hybridSearch(deps, scope, question, { topK: 8, neighborRadius: 1 }),
+        });
+        answer = result.answer;
+        mode = result.mode;
+        steps = result.steps;
+        if (result.fallbackReason) {
+          pushRuntimeLog("warn", "chat", `多步翻书降级为混合检索：${result.fallbackReason}`);
+          reason = `降级为混合检索：${result.fallbackReason}`;
+        }
+      }
+      const citations = registry.all();
       const citedNumbers = parseCitationNumbers(answer, citations.length);
       // 持久化：只存被引用的引用快照（全文模式注册的片可能很多，全存无意义）
       const convId = existing ? existing.id : kb.createConversation(notebookId());
       const cited = citations.filter((c) => citedNumbers.includes(c.displayNo));
-      kb.appendExchange(convId, question, answer, cited, plan.mode);
+      kb.appendExchange(convId, question, answer, cited, mode);
       return {
         answer,
         citedNumbers,
         citations: citations.map((c) => ({ displayNo: c.displayNo, locator: c.locator })),
-        mode: plan.mode,
+        mode,
+        steps,
         estimatedTokens: plan.estimatedTokens,
         threshold: plan.threshold,
-        reason: plan.reason ?? null,
+        reason,
         conversationId: convId,
       };
     } finally {
