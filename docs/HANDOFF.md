@@ -24,6 +24,7 @@ Windows 本地极简 RAG 知识库（仅 txt/md），全栈 TypeScript + Electro
 - keyring 正式接线 + 打包配置已落地（2026-12-30，Li 选定）：桌面端 API Key 优先存系统凭据管理器（@napi-rs/keyring 2.1.3，原生模块预编译 .node），不可用时回退 safeStorage 加密落盘，双不可用仅内存并注明；旧 safeStorage 密文自动迁移到 keyring 并清 config 密文；设置页显示存储后端，Key 不进配置明文/日志。secret-store 逻辑抽为 apps/desktop/src/secret-store.mjs 并有离线测试（正常/迁移/回退/双不可用）。打包：electron-builder 26.18，appId com.plainbase.app、productName Plainbase、asar + asarUnpack（**/*.node 与 @napi-rs/**）、core 经 extraResources 放 resources/core（主进程按 app.isPackaged 动态定位 import，开发期仍用仓库相对路径）、Windows 目标 NSIS + portable、占位图标 build/icon.png。Linux VM 实测：electron-builder --linux dir 产物验证 asarUnpack 解出 keyring .node、resources/core 齐全，打包应用 xvfb 启动冒烟通过（本机无 secret service，keyring 走回退不崩，kb.db 正常建）。electron 移到 devDependencies（builder 要求）。release/ 已入 .gitignore。
 - MCP 传输层已换官方 SDK（2026-12-30，Li 批准）：apps/cli 引入 @modelcontextprotocol/sdk 1.32.3 + zod 4.6.7（新建 apps/cli/package.json），kb.mjs 删除手写 JSON-RPC 分发，改 McpServer + StdioServerTransport 注册四工具（zod schema 声明参数、不接受 scope），core 工具逻辑不变。冒烟脚本 apps/cli/scripts/test/test-mcp-sdk.mjs 用 SDK Client 真实拉起 kb --mcp 子进程走 initialize/tools/list/tools/call/错误参数并通过；test-core 全过。未接 Claude Desktop 等真客户端验证。
 - 导入进度与错误报告已补（2026-12-30，Li Windows 真机首测反馈导入后界面停滞无进度无错误）：core scanNotebook onProgress 回调、桌面端 IPC 实时进度（阶段/文件数/当前文件/已嵌入/已用秒数）、模型请求 60 秒超时、HTTP 4xx 不重试、错误堆栈落盘 userData/plainbase.log 且界面显示日志路径、启动扫描错误回显界面。离线测试扩充进度事件断言并全过；修复版待 Li 拉取后真机复测。
+- 自动更新与 Windows 发版 workflow 已接线（2026-12-30）：apps/desktop 安装 `electron-updater`、在 `package.json` 添加 GitHub `publish` 配置，新增 `apps/desktop/src/updater.mjs` 与设置页更新按钮/启动检查开关（NSIS 一键下载重启更新，Portable 回退 GitHub Releases API 提示下载，开发模式禁用，离线静默不报错）；新增 `.github/workflows/release.yml`（推送 `v*` Tag 自动在 `windows-latest` 构建并发布）。离线单测 `test-updater.mjs` 已过；尚未推送真实 Tag 验证在线更新。
 - 尚未做：30 题正式评测、Windows 真机验证、在 Windows 上跑 npm run dist:win 出 NSIS/portable 并验证凭据管理器真机读写（Linux VM 交叉构建已实测失败：缺 wine 且只装了 linux 版 keyring .node，Windows 上 npm install 会装 win32 版，故必须在 Windows 构建）。pnpm 未在 VM 安装（desktop 用 npm）。
 
 - 文档体系已补齐（2026-12-30，Li 批准整套方案）：SPEC.md（单一事实源）、docs/architecture.md、CHANGELOG.md、LICENSE（MIT，版权人 Li）、docs/pitfalls.md（13 条踩坑）、ROADMAP.md；README 补文档导航。核对发现：`--serve` HTTP 入口尚未实现（PROJECT.md 形态描述与实现不一致），SPEC/ROADMAP 已如实标注为规划项，PROJECT.md 待修正或保留为目标形态说明。
@@ -35,18 +36,20 @@ Windows 本地极简 RAG 知识库（仅 txt/md），全栈 TypeScript + Electro
 - 方向变化更新 ROADMAP.md；决策理由记 docs/design-decisions.md。
 - 每次推送 GitHub 前核对文档与代码一致，未验证项如实标注，不把规划写成已实现。
 
+- 缺陷修复与交互改造已完成（2026-12-30，按 FIX-PLAN Phase 1–4 收口）：修复 `chunker.ts` 跳级标题空洞、`db.ts` `busy_timeout=5000` / 向量维度校验 / 更新文件清旧摘要、`retrieval.ts` 单文件占槽与行号升序重排、`chat.ts` 单行硬切全文直读空壳 / 合并引用与越界截断 / 双语提示词 / 清理历史编号 / 思考流与 `AbortSignal`；桌面端修复 `notebookId` 路径哈希、全链路云端同意门禁、空勾选不再等于全选、流式 `requestId` 与停止按钮、默认折叠右栏、隐藏英文菜单栏、历史对话下拉、防 XSS 与 `sandbox: true`；`test-mcp-sdk.mjs` 修复 Windows `mkdirSync` 兼容。回归测试 4/4 全过。
+
 ## 下一步
 
-1. Windows 真机复测：拉取最新 main，验证导入进度/错误报告修复、中文路径、凭据管理器真机读写；`npm run dist:win` 出 NSIS/portable 并验证安装运行。
+1. Windows 真机全链路复测：验证导入进度/错误报告修复、中文路径、凭据管理器真机读写，并按 FIX-PLAN 6 项点验清单确认界面、菜单栏、右栏折叠、云端门禁、停止生成、引用跳转与历史切换；`npm run dist:win` 出 NSIS/portable 并验证安装运行。
 2. 30 题正式评测（10 细节/8 跨文档/6 多轮指代/6 无答案；红线：细节召回 ≥85%、引用准确率 ≥90%、拒答 6/6），语料用 Li 真实笔记，未达标不算立项完成。
-3. 全文直读模式真实 API 实测（引用纪律）；之后语言跟随调优、非思考强模型对比、正式图标。详见 ROADMAP.md。
+3. 全文直读模式真实 API 实测（引用纪律）；视需要打 `v*` Tag 实测 `.github/workflows/release.yml` 与 NSIS 在线自动更新；之后语言跟随调优、非思考强模型对比、正式图标。详见 ROADMAP.md。
 
 ## 文件地图
 
 - `README.md` 运行/打包/测试命令与文档导航；`SPEC.md` 单一事实源；`ROADMAP.md` 方向；`CHANGELOG.md` 变更
 - `PROJECT.md` 入口与硬性要求速记；`docs/architecture.md` 架构；`docs/design-decisions.md` 决策与修正；`docs/pitfalls.md` 踩坑记录
 - `packages/core/src/` 核心引擎 12 模块（tokenizer/vector-math/encoding/types/chunker/db/providers/retrieval/ingestion/tools/chat/insights）
-- `apps/desktop/` Electron 三栏客户端（main/preload/renderer/secret-store）；`apps/cli/` CLI + MCP stdio + spike/test 脚本
+- `apps/desktop/` Electron 三栏客户端（main/preload/renderer/secret-store/updater）；`apps/cli/` CLI + MCP stdio + spike/test 脚本
 - `eval/eval-dataset.template.json` 评测集模板；`output/` 实测报告（epub 语料与 kb.db 不入库）
 
 ## 一键接续提示词

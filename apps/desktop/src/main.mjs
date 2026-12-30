@@ -1,11 +1,13 @@
 // Electron 主进程：进程内直调 core（一库三入口的 GUI 入口）。
 // API Key 优先存系统凭据管理器（@napi-rs/keyring），不可用时回退 safeStorage 加密落盘。
-import { app, BrowserWindow, dialog, ipcMain, safeStorage } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, Menu, safeStorage, shell } from "electron";
+import updaterPkg from "electron-updater";
 import { readFileSync, writeFileSync, existsSync, mkdirSync, appendFileSync } from "node:fs";
 import { createHash } from "node:crypto";
-import { basename, join } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createSecretStore, loadKeyringEntry } from "./secret-store.mjs";
+import { createUpdater } from "./updater.mjs";
 
 // core 定位：开发期用仓库内 packages/core；打包后 core 经 extraResources 放在 resources/core。
 // .ts 靠 Node 24 type stripping 直接运行（core 只用 erasable 语法）。
@@ -28,10 +30,12 @@ const DEFAULT_CONFIG = {
   // 全文直读阈值（估算 token）；勾选来源不超过它就整篇进上下文，0 = 禁用
   fullReadMaxTokens: 30000,
   cloudConsent: false,
+  autoCheckUpdates: true,
 };
 
 let win;
 let kb;
+let updater;
 let config = { ...DEFAULT_CONFIG };
 let apiKey = process.env.KB_API_KEY ?? "";
 const secretStore = createSecretStore({ keyringEntry: loadKeyringEntry(), safeStorage });
@@ -74,11 +78,32 @@ function saveConfig() {
   writeFileSync(configPath(), JSON.stringify({ config, keyEncrypted: legacyKeyEncrypted }, null, 2));
 }
 
+const activeChats = new Map();
+
 function notebookId() {
+  if (!config.notebookPath) return "default";
+  const normalized = resolve(config.notebookPath).toLowerCase();
+  return createHash("sha256").update(normalized).digest("hex").slice(0, 12);
+}
+
+function notebookName() {
   return config.notebookPath ? basename(config.notebookPath) : "default";
 }
 
-function isLocalUrl(url) { return /127\.0\.0\.1|localhost/.test(url); }
+function isLocalUrl(url) {
+  try {
+    const host = new URL(url).hostname;
+    return host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]";
+  } catch {
+    return false;
+  }
+}
+
+function assertCloudConsent() {
+  if (!isLocalUrl(config.baseUrl) && !config.cloudConsent) {
+    throw new Error("当前使用云端 API，请先在「模型设置」中勾选同意将笔记内容发送至云端接口。");
+  }
+}
 
 function modelDeps() {
   const resolveSecret = async () => apiKey || undefined;
@@ -99,7 +124,7 @@ function modelDeps() {
 async function scanCurrent() {
   if (!config.notebookPath) throw new Error("尚未选择笔记本目录");
   const deps = modelDeps();
-  kb.upsertNotebook(notebookId(), notebookId(), config.notebookPath);
+  kb.upsertNotebook(notebookId(), notebookName(), config.notebookPath);
   kb.setCloudIndexingConsent(notebookId(), config.cloudConsent);
   try {
     return await scanNotebook({
@@ -180,6 +205,7 @@ function registerIpc() {
   ipcMain.handle("notebook:scan", async () => scanCurrent());
   ipcMain.handle("sources:list", () => kb.listFiles({ notebookId: notebookId() }));
   ipcMain.handle("insights:generate", async () => {
+    assertCloudConsent();
     const deps = modelDeps();
     const files = kb.listFiles({ notebookId: notebookId() }).filter((f) => !f.summary && !f.isAiNote);
     let done = 0;
@@ -200,9 +226,18 @@ function registerIpc() {
   ipcMain.handle("source:read", (_e, chunkId, radius) =>
     kb.readChunk({ notebookId: notebookId() }, chunkId, radius ?? 1));
   ipcMain.handle("chat:mode", (_e, allowedFileIds) => {
-    const scope = { notebookId: notebookId(), allowedFileIds: allowedFileIds?.length ? allowedFileIds : undefined };
+    if (!Array.isArray(allowedFileIds) || allowedFileIds.length === 0) {
+      return { mode: "none", estimatedTokens: 0, threshold: Number(config.fullReadMaxTokens) || 0, reason: "未勾选来源" };
+    }
+    const scope = { notebookId: notebookId(), allowedFileIds };
     const plan = planChatMode(scope);
     return { mode: plan.mode, estimatedTokens: plan.estimatedTokens, threshold: plan.threshold, reason: plan.reason ?? null };
+  });
+  ipcMain.handle("chat:list", () => kb.listConversations(notebookId()));
+  ipcMain.handle("chat:get", (_e, id) => kb.getConversation(id));
+  ipcMain.handle("chat:abort", (_e, requestId) => {
+    activeChats.get(requestId)?.abort();
+    return true;
   });
   ipcMain.handle("chat:latest", () => {
     const id = kb.latestConversationId(notebookId());
@@ -212,64 +247,105 @@ function registerIpc() {
     const id = kb.createConversation(notebookId());
     return kb.getConversation(id);
   });
-  ipcMain.handle("chat:ask", async (event, question, allowedFileIds, conversationId) => {
-    const deps = modelDeps();
-    const scope = { notebookId: notebookId(), allowedFileIds: allowedFileIds?.length ? allowedFileIds : undefined };
-    const plan = planChatMode(scope);
-    const registry = new CitationRegistry();
-    let citations;
-    let messages;
-    // 历史从库里取最近 3 轮，与渲染层状态解耦，重启后追问仍有上下文
-    const existing = conversationId ? kb.getConversation(conversationId) : null;
-    const history = (existing?.messages ?? []).slice(-6).map((m) => ({ role: m.role, content: m.content }));
-    if (plan.mode === "full-read") {
-      citations = registry.register(plan.fullReadFiles.flatMap((f) => f.chunks));
-      messages = buildFullReadMessages(citations, plan.fullReadFiles, question, history);
-    } else {
-      const hits = await hybridSearch(deps, scope, question, { topK: 8 });
-      citations = registry.register(hits);
-      messages = buildGroundedMessages(citations, question, history);
+  ipcMain.handle("chat:ask", async (event, question, allowedFileIds, conversationId, requestId) => {
+    assertCloudConsent();
+    if (!Array.isArray(allowedFileIds) || allowedFileIds.length === 0) {
+      throw new Error("请先在左侧勾选至少一个来源文件后再提问。");
     }
-    const answer = await streamChat(
-      { baseUrl: config.baseUrl, model: config.chatModel, secretRef: "main" },
-      deps.resolveSecret,
-      messages,
-      (token) => event.sender.send("chat:token", token),
-    );
-    const citedNumbers = parseCitationNumbers(answer);
-    // 持久化：只存被引用的引用快照（全文模式注册的片可能很多，全存无意义）
-    const convId = existing ? existing.id : kb.createConversation(notebookId());
-    const cited = citations.filter((c) => citedNumbers.includes(c.displayNo));
-    kb.appendExchange(convId, question, answer, cited, plan.mode);
-    return {
-      answer,
-      citedNumbers,
-      citations: citations.map((c) => ({ displayNo: c.displayNo, locator: c.locator })),
-      mode: plan.mode,
-      estimatedTokens: plan.estimatedTokens,
-      threshold: plan.threshold,
-      reason: plan.reason ?? null,
-      conversationId: convId,
-    };
+    const controller = new AbortController();
+    if (requestId) activeChats.set(requestId, controller);
+    try {
+      const deps = modelDeps();
+      const scope = { notebookId: notebookId(), allowedFileIds };
+      const plan = planChatMode(scope);
+      const registry = new CitationRegistry();
+      let citations;
+      let messages;
+      // 历史从库里取最近 3 轮，与渲染层状态解耦，重启后追问仍有上下文
+      const existing = conversationId ? kb.getConversation(conversationId) : null;
+      const history = (existing?.messages ?? []).slice(-6).map((m) => ({ role: m.role, content: m.content }));
+      if (plan.mode === "full-read") {
+        citations = registry.register(plan.fullReadFiles.flatMap((f) => f.chunks));
+        messages = buildFullReadMessages(citations, plan.fullReadFiles, question, history);
+      } else {
+        const hits = await hybridSearch(deps, scope, question, { topK: 8, neighborRadius: 1 });
+        citations = registry.register(hits);
+        messages = buildGroundedMessages(citations, question, history);
+      }
+      const answer = await streamChat(
+        { baseUrl: config.baseUrl, model: config.chatModel, secretRef: "main" },
+        deps.resolveSecret,
+        messages,
+        (token) => event.sender.send("chat:token", { requestId, token }),
+        {
+          signal: controller.signal,
+          onReasoning: (token) => event.sender.send("chat:reasoning", { requestId, token }),
+        },
+      );
+      const citedNumbers = parseCitationNumbers(answer, citations.length);
+      // 持久化：只存被引用的引用快照（全文模式注册的片可能很多，全存无意义）
+      const convId = existing ? existing.id : kb.createConversation(notebookId());
+      const cited = citations.filter((c) => citedNumbers.includes(c.displayNo));
+      kb.appendExchange(convId, question, answer, cited, plan.mode);
+      return {
+        answer,
+        citedNumbers,
+        citations: citations.map((c) => ({ displayNo: c.displayNo, locator: c.locator })),
+        mode: plan.mode,
+        estimatedTokens: plan.estimatedTokens,
+        threshold: plan.threshold,
+        reason: plan.reason ?? null,
+        conversationId: convId,
+      };
+    } finally {
+      if (requestId) activeChats.delete(requestId);
+    }
   });
+  ipcMain.handle("update:state", () => updater.getState());
+  ipcMain.handle("update:check", () => updater.check({ silent: false }));
+  ipcMain.handle("update:download", () => updater.download());
+  ipcMain.handle("update:install", () => updater.install());
+  ipcMain.handle("update:open", () => updater.openReleases());
 }
 
 app.whenReady().then(() => {
   loadConfig();
   kb = new KnowledgeBase(dbPath());
+  updater = createUpdater({
+    app,
+    shell,
+    autoUpdater: updaterPkg.autoUpdater,
+    onStatus: (state) => win?.webContents.send("update:status", state),
+  });
   registerIpc();
+  Menu.setApplicationMenu(null);
+  const iconPath = join(import.meta.dirname, "../build/icon.png");
   win = new BrowserWindow({
     width: 1400, height: 900,
+    ...(existsSync(iconPath) ? { icon: iconPath } : {}),
     webPreferences: {
       preload: join(import.meta.dirname, "preload.cjs"),
       contextIsolation: true,
       nodeIntegration: false,
+      sandbox: true,
     },
+  });
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^https?:\/\//.test(url)) shell.openExternal(url);
+    return { action: "deny" };
+  });
+  win.webContents.on("will-navigate", (e, url) => {
+    if (!url.startsWith("file://")) e.preventDefault();
   });
   win.loadFile(join(import.meta.dirname, "renderer", "index.html"));
   if (config.notebookPath && existsSync(config.notebookPath)) {
     win.webContents.once("did-finish-load", () => {
       scanCurrent().catch((err) => win?.webContents.send("scan:error", String(err.message ?? err)));
+    });
+  }
+  if (app.isPackaged && config.autoCheckUpdates) {
+    win.webContents.once("did-finish-load", () => {
+      updater.check({ silent: true });
     });
   }
 });
