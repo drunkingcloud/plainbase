@@ -8,7 +8,7 @@ Windows 本地极简 RAG 知识库（仅 txt/md），全栈 TypeScript + Electro
 
 见 `PROJECT.md` 硬性要求速记。阶段门禁：阶段 0 Spike + 30 题评测未达红线（细节召回 ≥85%、引用准确率 ≥90%、拒答 6/6），不进阶段二界面。
 
-## 当前进度（2026-12-29）
+## 当前进度（截至 2026-12-30）
 
 - 已建项目骨架：`packages/core`（tokenizer / vector-math / encoding / types）、`apps/cli/scripts/spike` 三个 Spike 脚本、`eval` 评测集模板。
 - Spike 1/2 已在 Juno VM（Linux，Node v24.22.1）用合成样本跑通，结果在 `output/spike-results-2026-12-29.md`：FTS5 可用、GBK 解码正确、bigram 召回成立、2 万切片全量余弦约 28–42 ms。
@@ -37,19 +37,18 @@ Windows 本地极简 RAG 知识库（仅 txt/md），全栈 TypeScript + Electro
 
 ## 下一步
 
-1. Li 在 Windows 上用真实 50–100 篇 md/txt 跑 Spike 1（脚本支持传语料目录），确认编码与召回；同时准备 30 题评测集。
-2. 配置 embedding/rerank（硅基流动或 Ollama）跑 Spike 3，记录分数分布与前缀效果。
-3. 两项达标后进阶段一：chunker + schema + 混合检索 + 4 个 MCP 工具 + `kb scan` / `kb --mcp`。
+1. Windows 真机复测：拉取最新 main，验证导入进度/错误报告修复、中文路径、凭据管理器真机读写；`npm run dist:win` 出 NSIS/portable 并验证安装运行。
+2. 30 题正式评测（10 细节/8 跨文档/6 多轮指代/6 无答案；红线：细节召回 ≥85%、引用准确率 ≥90%、拒答 6/6），语料用 Li 真实笔记，未达标不算立项完成。
+3. 全文直读模式真实 API 实测（引用纪律）；之后语言跟随调优、非思考强模型对比、正式图标。详见 ROADMAP.md。
 
 ## 文件地图
 
-- `PROJECT.md` 入口与硬性要求
-- `docs/design-decisions.md` 已定版决策与两处修正（node:sqlite 版本门禁、keyring 原生模块打包）
-- `packages/core/src/` 核心引擎（阶段一在此扩充 db/ingestion/providers/retrieval/mcp）
-- `apps/cli/scripts/spike/` Spike 1–3 与 run-all
-- `eval/eval-dataset.template.json` 评测集模板
-- `output/spike-results-2026-12-29.md` 首轮 Spike 结果
+- `README.md` 运行/打包/测试命令与文档导航；`SPEC.md` 单一事实源；`ROADMAP.md` 方向；`CHANGELOG.md` 变更
+- `PROJECT.md` 入口与硬性要求速记；`docs/architecture.md` 架构；`docs/design-decisions.md` 决策与修正；`docs/pitfalls.md` 踩坑记录
+- `packages/core/src/` 核心引擎 12 模块（tokenizer/vector-math/encoding/types/chunker/db/providers/retrieval/ingestion/tools/chat/insights）
+- `apps/desktop/` Electron 三栏客户端（main/preload/renderer/secret-store）；`apps/cli/` CLI + MCP stdio + spike/test 脚本
+- `eval/eval-dataset.template.json` 评测集模板；`output/` 实测报告（epub 语料与 kb.db 不入库）
 
 ## 一键接续提示词
 
-请接续 ~/workspace/projects/local-kb 项目：先读 PROJECT.md 与 docs/HANDOFF.md、docs/design-decisions.md，按阶段门禁推进，不要跳过 Spike 与评测直接写界面。
+请接续 Plainbase 项目（仓库 https://github.com/drunkingcloud/plainbase）：先读 README.md、SPEC.md、docs/HANDOFF.md、docs/pitfalls.md、ROADMAP.md，复述现状与下一步再动手。硬规矩与未验证项以 SPEC/HANDOFF 为准；功能变更同一次提交同步 SPEC+CHANGELOG+HANDOFF。
