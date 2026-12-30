@@ -2,13 +2,13 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<title>local-kb</title>
+<title>Plainbase</title>
 <link rel="stylesheet" href="styles.css">
 </head>
 <body>
 <aside id="sources-pane">
   <header>
-    <h1>local-kb</h1>
+    <h1>Plainbase</h1>
     <button id="pick-notebook">选择笔记本目录</button>
     <button id="rescan">重新扫描</button>
     <button id="gen-insights">生成摘要与建议问题</button>
@@ -21,6 +21,10 @@
 </aside>
 
 <main id="chat-pane">
+  <header id="chat-header">
+    <span id="mode-badge" class="muted">模式：—</span>
+    <button id="new-chat">新建对话</button>
+  </header>
   <div id="messages"></div>
   <form id="ask-form">
     <textarea id="question" rows="3" placeholder="向选中的资料提问…（Enter 发送，Shift+Enter 换行）"></textarea>
@@ -41,6 +45,7 @@
     <label>Embedding 模型<input name="embedModel"></label>
     <label>Rerank 模型（留空关闭）<input name="rerankModel"></label>
     <label>Chat 模型<input name="chatModel"></label>
+    <label>全文直读上限（估算 token，0 = 禁用，超过走检索）<input name="fullReadMaxTokens" type="number" min="0" step="1000"></label>
     <label>API Key（留空保持不变）<input name="apiKey" type="password" autocomplete="off"></label>
     <label class="check"><input name="cloudConsent" type="checkbox"> 允许把本地文本发送到云端做 embedding</label>
     <p id="settings-note" class="muted"></p>

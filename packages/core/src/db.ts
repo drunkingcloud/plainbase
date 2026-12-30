@@ -77,6 +77,26 @@ export interface FileRecord {
   suggestedQuestions: string[];
 }
 
+export interface StoredCitation {
+  displayNo: number;
+  locator: SourceLocator;
+}
+
+export interface StoredMessage {
+  id: number;
+  role: "user" | "assistant";
+  content: string;
+  mode: string | null; // assistant 消息的生成模式 full-read / retrieval，旧数据为 null
+  citations: StoredCitation[];
+}
+
+export interface ConversationRecord {
+  id: number;
+  notebookId: string;
+  title: string;
+  messages: StoredMessage[];
+}
+
 export class KnowledgeBase {
   private db: DatabaseSync;
 
@@ -87,6 +107,14 @@ export class KnowledgeBase {
     const cols = this.db.prepare("PRAGMA table_info(files)").all() as { name: string }[];
     if (!cols.some((c) => c.name === "suggested_questions")) {
       this.db.exec("ALTER TABLE files ADD COLUMN suggested_questions TEXT");
+    }
+    const msgCols = this.db.prepare("PRAGMA table_info(messages)").all() as { name: string }[];
+    if (!msgCols.some((c) => c.name === "mode")) {
+      this.db.exec("ALTER TABLE messages ADD COLUMN mode TEXT");
+    }
+    const convCols = this.db.prepare("PRAGMA table_info(conversations)").all() as { name: string }[];
+    if (!convCols.some((c) => c.name === "updated_at")) {
+      this.db.exec("ALTER TABLE conversations ADD COLUMN updated_at TEXT");
     }
   }
 
@@ -269,5 +297,119 @@ export class KnowledgeBase {
       "SELECT id FROM chunks WHERE file_id = ? AND seq BETWEEN ? AND ? ORDER BY seq",
     ).all(center.file_id, center.seq - neighborRadius, center.seq + neighborRadius) as { id: number }[];
     return rows.map((r) => this.locator(r.id)).filter((x): x is SourceLocator => x !== null);
+  }
+
+  // scope 内全部切片（全文直读的引用单位），按文件、seq 排序。
+  listChunks(scope: Scope): SourceLocator[] {
+    const fileIds = this.scopeFileIds(scope);
+    if (!fileIds.length) return [];
+    const placeholders = fileIds.map(() => "?").join(",");
+    const rows = this.db.prepare(
+      `SELECT c.id FROM chunks c JOIN files f ON f.id = c.file_id
+       WHERE c.file_id IN (${placeholders}) ORDER BY f.rel_path, c.seq`,
+    ).all(...fileIds) as { id: number }[];
+    return rows.map((r) => this.locator(r.id)).filter((x): x is SourceLocator => x !== null);
+  }
+
+  // ---- 对话持久化：conversations / messages / citations ----
+  // 引用存快照（quote + 文件 + 行号 + sha），文件改版或 chunk 被删后仍可还原当时依据。
+
+  createConversation(notebookId: string, title = ""): number {
+    const info = this.db.prepare(
+      "INSERT INTO conversations(notebook_id, title, updated_at) VALUES (?, ?, datetime('now'))",
+    ).run(notebookId, title);
+    return Number(info.lastInsertRowid);
+  }
+
+  listConversations(notebookId: string): { id: number; title: string; messageCount: number }[] {
+    const rows = this.db.prepare(
+      `SELECT c.id, c.title, COUNT(m.id) AS n FROM conversations c
+       LEFT JOIN messages m ON m.conversation_id = c.id
+       WHERE c.notebook_id = ? GROUP BY c.id
+       ORDER BY COALESCE(c.updated_at, c.created_at) DESC, c.id DESC`,
+    ).all(notebookId) as Record<string, unknown>[];
+    return rows.map((r) => ({ id: Number(r.id), title: String(r.title), messageCount: Number(r.n) }));
+  }
+
+  latestConversationId(notebookId: string): number | null {
+    const row = this.db.prepare(
+      `SELECT id FROM conversations WHERE notebook_id = ?
+       ORDER BY COALESCE(updated_at, created_at) DESC, id DESC LIMIT 1`,
+    ).get(notebookId) as { id: number } | undefined;
+    return row ? Number(row.id) : null;
+  }
+
+  // 一轮问答原子落库：user + assistant 消息，assistant 的引用快照随行写入。
+  appendExchange(
+    conversationId: number,
+    question: string,
+    answer: string,
+    citations: StoredCitation[],
+    mode: string,
+  ): { userMessageId: number; assistantMessageId: number } {
+    this.db.exec("BEGIN");
+    try {
+      const userInfo = this.db.prepare(
+        "INSERT INTO messages(conversation_id, role, content) VALUES (?, 'user', ?)",
+      ).run(conversationId, question);
+      const asstInfo = this.db.prepare(
+        "INSERT INTO messages(conversation_id, role, content, mode) VALUES (?, 'assistant', ?, ?)",
+      ).run(conversationId, answer, mode);
+      const assistantMessageId = Number(asstInfo.lastInsertRowid);
+      const insertCitation = this.db.prepare(
+        `INSERT INTO citations(message_id, display_no, chunk_id, file_rel_path, file_sha256, heading, start_line, end_line, quote_snapshot)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      for (const { displayNo, locator } of citations) {
+        insertCitation.run(
+          assistantMessageId, displayNo, locator.chunkId, locator.file, locator.fileSha256,
+          locator.heading, locator.startLine, locator.endLine, locator.text,
+        );
+      }
+      this.db.prepare(
+        `UPDATE conversations SET updated_at = datetime('now'),
+           title = CASE WHEN title = '' THEN ? ELSE title END WHERE id = ?`,
+      ).run(question.slice(0, 60), conversationId);
+      this.db.exec("COMMIT");
+      return { userMessageId: Number(userInfo.lastInsertRowid), assistantMessageId };
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+
+  getConversation(conversationId: number): ConversationRecord | null {
+    const conv = this.db.prepare(
+      "SELECT id, notebook_id, title FROM conversations WHERE id = ?",
+    ).get(conversationId) as Record<string, unknown> | undefined;
+    if (!conv) return null;
+    const notebookId = String(conv.notebook_id);
+    const msgRows = this.db.prepare(
+      "SELECT id, role, content, mode FROM messages WHERE conversation_id = ? ORDER BY id",
+    ).all(conversationId) as Record<string, unknown>[];
+    const citStmt = this.db.prepare(
+      `SELECT display_no, chunk_id, file_rel_path, file_sha256, heading, start_line, end_line, quote_snapshot
+       FROM citations WHERE message_id = ? ORDER BY display_no`,
+    );
+    const messages: StoredMessage[] = msgRows.map((m) => ({
+      id: Number(m.id),
+      role: String(m.role) === "assistant" ? "assistant" : "user",
+      content: String(m.content),
+      mode: (m.mode as string) ?? null,
+      citations: (citStmt.all(Number(m.id)) as Record<string, unknown>[]).map((c) => ({
+        displayNo: Number(c.display_no),
+        locator: {
+          chunkId: c.chunk_id === null ? -1 : Number(c.chunk_id),
+          notebookId,
+          file: String(c.file_rel_path),
+          fileSha256: String(c.file_sha256),
+          heading: String(c.heading),
+          startLine: Number(c.start_line),
+          endLine: Number(c.end_line),
+          text: String(c.quote_snapshot),
+        },
+      })),
+    }));
+    return { id: Number(conv.id), notebookId, title: String(conv.title), messages };
   }
 }

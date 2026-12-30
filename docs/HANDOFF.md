@@ -20,7 +20,8 @@ Windows 本地极简 RAG 知识库（仅 txt/md），全栈 TypeScript + Electro
 - 阶段二 Electron 客户端首版已落地（2026-12-30，Li 选定进阶段二）：Electron 45.8.3 实测内置 Node v24.24.0 且 ENABLE_FTS5 可用（版本门禁通过）。apps/desktop 三栏界面（来源勾选/流式对话/原文抽屉），主进程进程内直调 core，CitationRegistry 统一编号、引用容错解析（[N1] 等漂移）、点击引用跳原文高亮命中片；模型设置页三槽位可配，Key 开发期经 safeStorage 加密落盘；默认搭配硅基流动 Qwen3-Embedding-0.6B + Qwen3-Reranker-0.6B + Qwen3-32B。core 新增 chat.ts（源锚定提示词/注册表/流式对话）。无头冒烟：xvfb 下启动 15 秒无 JS 错误（仅 dbus 噪声）。尚未在 Windows 真机运行验证。
 - Notebook 体验闭环已补（2026-12-30）：来源摘要 + 建议问题生成（core insights.ts，JSON 容错解析，写回 files.summary/suggested_questions，左栏展示、点问题直接提问）、回答存为笔记（notes/ 下 .md 含引用定位，索引标记 is_ai_note 且默认不勾选）。离线测试通过；真实 API 用 Qwen2.5-7B 对小说第一章生成摘要实测 JSON 格式成立（小模型摘要细节有误，正式档用强模型）。
 - 项目定名 Plainbase 并已推送 GitHub 公开仓库（2026-12-30，Li 选定公开）：https://github.com/drunkingcloud/plainbase ，main 分支 41 个文件，提交 6d9c21f（其前有 GitHub 生成的 Initial commit）。推送走 Muse GitHub 连接器快照（不含本地 Git 历史）；小说语料与 kb.db 按 .gitignore 未入库。本地目录仍为 local-kb。
-- 尚未做：30 题正式评测、Windows 凭据管理器（keyring）接线与打包、官方 MCP SDK 替换手写传输层、全文直读双模式路由、对话持久化接线、Windows 真机验证。pnpm 未在 VM 安装（desktop 用 npm 装了 electron）。
+- 全文直读双模式 + 对话持久化已落地（2026-12-30，Li 选定）：core chat.ts 新增保守 token 估算（CJK 1 字/token、其余 3 字符/token，另加行号/段头开销）、decideChatMode 路由（估算 ≤ fullReadMaxTokens 走全文，默认阈值 30000、设置页可调、0 禁用）、buildFullReadMessages（按 chunk 切段覆盖全部行、逐行 L 行号标记、引用走 CitationRegistry）；桌面端勾选变化即显示当前模式与估算/上限，文件缺失或 sha 与索引不一致时退回检索。对话持久化接线 conversations/messages/citations（messages.mode、conversations.updated_at 迁移列）：问答原子落库、只存被引用快照（quote/文件/行号/sha）、重开恢复最近对话并渲染引用（chunk 已删时用快照还原）、新建对话按钮、历史上下文从库取。离线测试扩充双模式阈值两侧/全文拼装/落库重开读回并全过；Electron xvfb 无头冒烟 15 秒无 JS 错误。未在 Windows 真机验证，未接真实 API 跑全文模式。
+- 尚未做：30 题正式评测、Windows 凭据管理器（keyring）接线与打包、官方 MCP SDK 替换手写传输层、Windows 真机验证。pnpm 未在 VM 安装（desktop 用 npm 装了 electron）。
 
 ## 下一步
 

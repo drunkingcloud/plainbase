@@ -1,15 +1,16 @@
 // 渲染层：三栏（来源勾选 / 对话 / 原文抽屉）。引用点击跳原文并高亮命中片。
 const $ = (id) => document.getElementById(id);
-const history = [];
-let citationsByNo = new Map();
+let conversationId = null;
 let streamingEl = null;
+let streamingCitations = new Map();
 
 function escapeHtml(text) {
   return text.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 }
 
 // 容忍 [1] / [N1] / [N]1 / 【1】漂移写法，渲染为可点击引用角标。
-function renderAnswer(el, text) {
+// 每条回答自带引用表，历史消息的引用不被新回答覆盖。
+function renderAnswer(el, text, citationsByNo) {
   el.innerHTML = escapeHtml(text).replace(
     /\[(?:N)?(\d+)\]|\[N\](\d+)|【(\d+)】/g,
     (match, a, b, c) => {
@@ -18,21 +19,73 @@ function renderAnswer(el, text) {
     },
   );
   el.querySelectorAll(".cite").forEach((chip) => {
-    chip.addEventListener("click", () => showCitation(Number(chip.dataset.no)));
+    chip.addEventListener("click", () => showCitation(Number(chip.dataset.no), citationsByNo));
   });
 }
 
-async function showCitation(no) {
+async function showCitation(no, citationsByNo) {
   const citation = citationsByNo.get(no);
   if (!citation) return;
   const { locator } = citation;
   $("drawer-meta").textContent = `[${no}] ${locator.file}${locator.heading ? " > " + locator.heading : ""} · L${locator.startLine}-L${locator.endLine}`;
-  const chunks = await window.kb.readSource(locator.chunkId, 1);
+  const chunks = locator.chunkId > 0 ? await window.kb.readSource(locator.chunkId, 1) : [];
+  if (!chunks.length) {
+    // chunk 已被重索引删除：用引用快照还原当时依据
+    $("drawer-body").innerHTML = `<div class="chunk hit">
+      <div class="loc">${escapeHtml(locator.file)} · L${locator.startLine}-L${locator.endLine}（引用快照）</div>
+      <pre>${escapeHtml(locator.text)}</pre></div>`;
+    return;
+  }
   $("drawer-body").innerHTML = chunks.map((chunk) => `
     <div class="chunk ${chunk.chunkId === locator.chunkId ? "hit" : ""}">
       <div class="loc">${escapeHtml(chunk.file)} · L${chunk.startLine}-L${chunk.endLine}</div>
       <pre>${escapeHtml(chunk.text)}</pre>
     </div>`).join("");
+}
+
+
+function modeLabel(mode, estimatedTokens, threshold) {
+  if (mode === "full-read") return `全文直读（估算 ${estimatedTokens} / 上限 ${threshold} tokens）`;
+  return estimatedTokens === null || estimatedTokens === undefined
+    ? "混合检索"
+    : `混合检索（全文估算 ${estimatedTokens} > 上限 ${threshold} tokens）`;
+}
+
+async function refreshModeBadge() {
+  const allowedFileIds = [...document.querySelectorAll("#source-list input:checked")].map((i) => Number(i.value));
+  try {
+    const plan = await window.kb.chatMode(allowedFileIds);
+    $("mode-badge").textContent = "模式：" + modeLabel(plan.mode, plan.estimatedTokens, plan.threshold)
+      + (plan.reason ? `（${plan.reason}）` : "");
+  } catch { $("mode-badge").textContent = "模式：—"; }
+}
+
+function appendMessage(role, content, citations, mode) {
+  const el = document.createElement("div");
+  el.className = `msg ${role}`;
+  if (role === "assistant") {
+    if (mode) {
+      const tag = document.createElement("div");
+      tag.className = "mode-tag";
+      tag.textContent = mode === "full-read" ? "全文直读" : "混合检索";
+      el.appendChild(tag);
+    }
+    const body = document.createElement("div");
+    renderAnswer(body, content, new Map((citations ?? []).map((c) => [c.displayNo, c])));
+    el.appendChild(body);
+  } else {
+    el.textContent = content;
+  }
+  $("messages").appendChild(el);
+  return el;
+}
+
+async function restoreConversation() {
+  const conv = await window.kb.latestConversation();
+  $("messages").innerHTML = "";
+  conversationId = conv?.id ?? null;
+  for (const msg of conv?.messages ?? []) appendMessage(msg.role, msg.content, msg.citations, msg.mode);
+  $("messages").scrollTop = $("messages").scrollHeight;
 }
 
 async function refreshSources() {
@@ -45,6 +98,10 @@ async function refreshSources() {
     ${(f.suggestedQuestions ?? []).map((q) => `<button class="suggest" data-q="${escapeHtml(q)}">${escapeHtml(q)}</button>`).join("")}
     </li>`).join("")
     || '<li class="muted">暂无来源，先选择笔记本目录。</li>';
+  document.querySelectorAll("#source-list input[type=checkbox]").forEach((box) => {
+    box.addEventListener("change", refreshModeBadge);
+  });
+  await refreshModeBadge();
   document.querySelectorAll(".suggest").forEach((chip) => {
     chip.addEventListener("click", () => {
       $("question").value = chip.dataset.q;
@@ -72,6 +129,7 @@ $("pick-notebook").addEventListener("click", async () => {
     reportScan(result.scan);
     await refreshConfig();
     await refreshSources();
+    await restoreConversation();
   } catch (err) { $("scan-status").textContent = String(err.message ?? err); }
 });
 
@@ -106,6 +164,7 @@ $("open-settings").addEventListener("click", async () => {
   form.embedModel.value = config.embedModel;
   form.rerankModel.value = config.rerankModel;
   form.chatModel.value = config.chatModel;
+  form.fullReadMaxTokens.value = config.fullReadMaxTokens;
   form.apiKey.value = "";
   form.cloudConsent.checked = config.cloudConsent;
   $("settings-note").textContent = config.hasKey ? "已保存 API Key（加密存储）。" : "尚未保存 API Key。";
@@ -120,6 +179,7 @@ $("save-settings").addEventListener("click", async (event) => {
     embedModel: form.embedModel.value.trim(),
     rerankModel: form.rerankModel.value.trim(),
     chatModel: form.chatModel.value.trim(),
+    fullReadMaxTokens: Math.max(0, Number(form.fullReadMaxTokens.value) || 0),
     apiKey: form.apiKey.value.trim(),
     cloudConsent: form.cloudConsent.checked,
   });
@@ -133,7 +193,7 @@ $("save-settings").addEventListener("click", async (event) => {
 window.kb.onToken((token) => {
   if (streamingEl) {
     streamingEl.dataset.raw += token;
-    renderAnswer(streamingEl, streamingEl.dataset.raw);
+    renderAnswer(streamingEl, streamingEl.dataset.raw, streamingCitations);
     $("messages").scrollTop = $("messages").scrollHeight;
   }
 });
@@ -158,9 +218,18 @@ $("ask-form").addEventListener("submit", async (event) => {
 
   const allowedFileIds = [...document.querySelectorAll("#source-list input:checked")].map((i) => Number(i.value));
   try {
-    const result = await window.kb.ask(question, allowedFileIds, history.slice(-6));
-    citationsByNo = new Map(result.citations.map((c) => [c.displayNo, c]));
-    renderAnswer(answerEl, result.answer);
+    const result = await window.kb.ask(question, allowedFileIds, conversationId);
+    conversationId = result.conversationId;
+    streamingCitations = new Map(result.citations.map((c) => [c.displayNo, c]));
+    const tag = document.createElement("div");
+    tag.className = "mode-tag";
+    tag.textContent = modeLabel(result.mode, result.estimatedTokens, result.threshold);
+    const body = document.createElement("div");
+    renderAnswer(body, result.answer, streamingCitations);
+    answerEl.innerHTML = "";
+    answerEl.appendChild(tag);
+    answerEl.appendChild(body);
+    $("mode-badge").textContent = "模式：" + tag.textContent;
     const saveBtn = document.createElement("button");
     saveBtn.textContent = "存为笔记";
     saveBtn.addEventListener("click", async () => {
@@ -176,7 +245,6 @@ $("ask-form").addEventListener("submit", async (event) => {
     });
     answerEl.appendChild(document.createElement("br"));
     answerEl.appendChild(saveBtn);
-    history.push({ role: "user", content: question }, { role: "assistant", content: result.answer });
   } catch (err) {
     answerEl.className = "msg error";
     answerEl.textContent = String(err.message ?? err);
@@ -194,4 +262,10 @@ $("question").addEventListener("keydown", (event) => {
   }
 });
 
-refreshConfig().then(refreshSources);
+$("new-chat").addEventListener("click", async () => {
+  const conv = await window.kb.newConversation();
+  conversationId = conv.id;
+  $("messages").innerHTML = "";
+});
+
+refreshConfig().then(refreshSources).then(restoreConversation);

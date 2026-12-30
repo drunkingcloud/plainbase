@@ -52,3 +52,8 @@ dialog input[type="text"], dialog label input:not([type="checkbox"]) {
 }
 dialog .check { display: flex; gap: 8px; align-items: center; }
 dialog menu { display: flex; justify-content: flex-end; gap: 8px; padding: 0; }
+
+#chat-header { display: flex; align-items: center; justify-content: space-between; padding-bottom: 8px; }
+#mode-badge { font-size: 12px; }
+#new-chat { margin: 0; }
+.msg .mode-tag { color: #888; font-size: 11px; margin-bottom: 6px; }

@@ -6,6 +6,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   KnowledgeBase, scanNotebook, KnowledgeTools, chunkText, tokenize,
+  CitationRegistry, estimateTokens, estimateFullReadTokens, decideChatMode,
+  buildFullReadMessages,
 } from "../../../../packages/core/src/index.ts";
 
 const DIM = 256;
@@ -96,5 +98,64 @@ assert.ok(scopedSearch.structuredContent.locators.every((l) => l.file === "生�
 const scopedRead = await scopedTools.call("read_source", { chunk_id: topId });
 assert.equal(scopedRead.isError, true, "scope 外 chunk 读取必须拒绝");
 
+
+// ---- 全文直读双模式路由 ----
+// 估算保守性：中文 1 字≈1 token，英文约 3 字符/token（均高于真实值）
+assert.equal(estimateTokens("本地知识库"), 5);
+assert.ok(estimateTokens("hello world this is plain text") >= 8);
+
+// 阈值两侧：等于上限走全文，超 1 走检索，0 禁用
+assert.equal(decideChatMode(30000, 30000), "full-read");
+assert.equal(decideChatMode(30001, 30000), "retrieval");
+assert.equal(decideChatMode(10, 0), "retrieval");
+
+// 全文拼装：段首引用号、逐行 L 标记、标题/空行间隙不丢行
+const archChunks = kb.listChunks({ notebookId: "nb1" }).filter((c) => c.file === "架构.md");
+assert.ok(archChunks.length >= 2, "架构.md 应有多个切片");
+const archText = "# 架构\n\n## 混合检索\n\n混合检索由向量召回与 BM25 关键词检索两路组成，融合后用重排模型精排。\n\n## 存储\n\n知识库使用单个 SQLite 文件，FTS5 加中文 bigram 预分词。\n";
+const fullReadFiles = [{ relPath: "架构.md", text: archText, chunks: archChunks }];
+const registry = new CitationRegistry();
+const fullCitations = registry.register(archChunks);
+const fullMsgs = buildFullReadMessages(fullCitations, fullReadFiles, "混合检索怎么组成？");
+const fullBody = fullMsgs[fullMsgs.length - 1].content;
+assert.ok(fullBody.includes("[1] 文件: 架构.md"), "段首应有引用编号");
+assert.ok(fullBody.includes("L1 # 架构"), "标题行应带行号标记并入首段");
+assert.ok(fullBody.includes("L5 混合检索由向量召回"), "正文行号应与原文一致");
+assert.ok(fullBody.includes("问题：混合检索怎么组成？"));
+const est = estimateFullReadTokens(fullReadFiles);
+assert.ok(est > estimateTokens(archText), "估算应含行号/段头开销");
+assert.equal(decideChatMode(est, est), "full-read", "小文件在阈值内走全文");
+assert.equal(decideChatMode(est, est - 1), "retrieval", "超阈值走检索");
+
+// ---- 对话持久化：落库 -> 关库重开 -> 读回引用快照 ----
+const dbFile = join(root, "persist-test.db");
+const kb2 = new KnowledgeBase(dbFile);
+kb2.upsertNotebook("nb1", "测试库", root);
+const convId = kb2.createConversation("nb1");
+const citedLocator = search.structuredContent.locators[0];
+kb2.appendExchange(convId, "混合检索怎么融合？", "向量与 BM25 两路融合后重排[1]。", [{ displayNo: 1, locator: citedLocator }], "full-read");
+kb2.appendExchange(convId, "存储用什么？", "单个 SQLite 文件[1]。", [{ displayNo: 1, locator: citedLocator }], "retrieval");
+const conv2Id = kb2.createConversation("nb1");
+assert.notEqual(conv2Id, convId, "新建对话应是独立会话");
+assert.equal(kb2.latestConversationId("nb1"), conv2Id);
+kb2.close();
+
+const kb3 = new KnowledgeBase(dbFile);
+const restored = kb3.getConversation(convId);
+assert.equal(restored.messages.length, 4, "两轮问答应全部恢复");
+assert.equal(restored.messages[0].role, "user");
+assert.equal(restored.messages[1].mode, "full-read");
+assert.equal(restored.messages[3].mode, "retrieval");
+assert.equal(restored.title, "混合检索怎么融合？", "标题取首问");
+const snap = restored.messages[1].citations[0];
+assert.equal(snap.displayNo, 1);
+assert.equal(snap.locator.file, "架构.md");
+assert.equal(snap.locator.fileSha256, citedLocator.fileSha256);
+assert.equal(snap.locator.startLine, citedLocator.startLine);
+assert.ok(snap.locator.text.includes("混合检索"), "引用快照应含原文片段");
+assert.equal(kb3.getConversation(conv2Id).messages.length, 0, "新对话为空");
+assert.equal(kb3.listConversations("nb1").length, 2);
+kb3.close();
+
 kb.close();
-console.log("全部测试通过: FTS5 / 同意门禁 / .kbignore / GBK / 增量 / chunker 行号 / 4 工具 / scope 隔离");
+console.log("全部测试通过: FTS5 / 同意门禁 / .kbignore / GBK / 增量 / chunker 行号 / 4 工具 / scope 隔离 / 双模式路由 / 全文拼装 / 对话持久化");
