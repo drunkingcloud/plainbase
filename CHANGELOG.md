@@ -19,7 +19,11 @@
   - `packages/core/src/retrieval.ts`：新增单文件按行号 5–8 位置桶轮询均衡（Order-Bucket `diversity`，默认开启）与 `hybridSearchDetailed()` 命中分布统计（盲区雷达）。
   - `packages/core/src/tools.ts` / `db.ts`：`get_outline` 对无 Markdown 标题且 `>20` 片的长文件自动生成等距虚拟导航锚点；`read_source` 的 `neighbor_radius` 上限放宽至 5；`search_knowledge` 追加分布提示。
   - `packages/core/src/agent.ts`：新增泛用多步翻书引擎 `runAgenticChat()`，复用锁死 `scope` 的 4 个只读工具，最多 4 轮翻书、24,000 字符阅读预算，已读原文实时注册 `CitationRegistry`，支持 `AbortSignal` 中断及不支持 `tools` 时自动降级到单轮混合检索（`neighborRadius: 1`）。
-  - 桌面端接入 `runAgenticChat`、`chat:step` 实时进度（带 `requestId` 隔离）、可折叠「翻书轨迹」UI 与 `多步翻书` 模式徽标；`test-core.mjs` 补齐 4 项离线 Mock 回归单测（真机 UI 实测待验收）。
+  - 桌面端接入 `runAgenticChat`、`chat:step` 实时进度（带 `requestId` 隔离）、可折叠「翻书轨迹」UI 与 `多步翻书` 模式徽标；`test-core.mjs` 补齐 4 项离线 Mock 回归单测（已通过桌面端真机 `DeepSeek-V3.2` 验证）。
+- 泛用章节导览索引与术语/译名/别名展开（Step 2，按需可选，适配哲学/人文经典与长篇小说）：
+  - `packages/core/src/db.ts` & `sections.ts`：新增 `section_summaries` 表（文件变更重索引自动清空）与 `notebooks.aliases_json` 迁移列；新增 `planFileSections()` / `generateSectionSummaries()`（按真实标题或无标题 4–20 虚拟节生成 1–2 句泛用摘要）与 `parseAliasGroups()` / `formatAliasGroups()`。
+  - `packages/core/src/tools.ts` & `retrieval.ts` & `agent.ts`：`get_outline` 对已生成导览的文件优先展示带摘要的章节地图；`hybridSearchDetailed` 支持按笔记本别名表自动做同 `scope` FTS 展开；`agent.ts` 补充通读完整段落、注意同段转折与自我纠正的提示词约束。
+  - 桌面端新增左栏「生成章节导览」按钮（受 `assertCloudConsent` 保护并实时展示进度）与设置页「术语 / 译名 / 别名表」多行输入框（保存不触发重扫）；`test-core.mjs` 补齐 3 项离线单测（桌面端真机实测待验收）。
 - MCP A+B 接管能力（`--admin` 显式开关，默认 4 个只读工具契约不变）：`apps/cli/src/kb.mjs` 新增 8 个数据库/运维工具（`list_notebooks`、`get_app_status`、`get_logs`、`scan_notebook`、`list_conversations`、`get_conversation`、`delete_conversation`、`save_note`）与 3 个 Live Bridge 工具（`desktop_status`、`desktop_logs`、`desktop_action`）；桌面端新增 `apps/desktop/src/bridge.mjs`（仅监听 `127.0.0.1`、随机 Bearer Token 写 `userData/bridge.json`、拒绝带 `Origin` 请求）并捕获渲染层 `console-message` warning/error 与主进程错误供实时查询。新增 `test-bridge.mjs` 并扩展 `test-mcp-sdk.mjs` 验证 `--admin`。
 - 桌面端自动更新（GitHub Releases）：接入 `electron-updater` 与 `publish` 配置（`drunkingcloud/plainbase`）；NSIS 安装版支持检查 → 下载进度 → 一键重启更新，Portable 便携版回退到 GitHub Releases API 比对版本号并打开下载页，开发模式禁用；新增启动自动检查开关（默认开启、离线静默失败）与离线单元测试 `apps/desktop/scripts/test-updater.mjs`。
 - 新增 `.github/workflows/release.yml`：推送 `v*` Tag 时在 `windows-latest` 自动运行 `npm run dist:win` 并发布 NSIS/Portable 安装包、`latest.yml` 与 `.blockmap` 到 GitHub Releases（尚未触发真实 Tag 验证）。

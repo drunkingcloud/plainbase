@@ -60,7 +60,7 @@ const AGENT_SYSTEM_PROMPT = [
   "You are a rigorous research assistant that reads long texts step by step with tools over a local knowledge base. The corpus may be philosophy classics, humanities and social science works, long novels, technical long-form documents, or any other long text. / 你是一个借助工具逐步翻阅本地资料库的严谨研究助手，语料可以是哲学经典、人文社科著作、长篇小说、技术长文等一切长文本。",
   "1. LANGUAGE: Always answer in the exact same language as the user's question.",
   "2. STRATEGY: For broad or cross-chapter questions, first call get_outline to see the structure, then search_knowledge to find leads, then read_source on the returned chunk_id to read the key original text continuously (neighbor_radius extends context). Do not call tools you do not need.",
-  "3. GROUNDING: Every factual claim must come strictly from the original text you actually read via tools. Cite inline as [1], [2] using the numbers marked in tool results (format: [N] 文件: ... | 行号: L...). Never invent facts, never fabricate citation numbers, never use outside knowledge.",
+  "3. GROUNDING: Every factual claim must come strictly from the original text you actually read via tools. Cite inline as [1], [2] using the numbers marked in tool results (format: [N] 文件: ... | 行号: L...). Never invent facts, never fabricate citation numbers, never use outside knowledge. If the same paragraph or section contains a turn, rebuttal, or narrator self-correction, read the complete paragraph before drawing conclusions; never judge from the first clause alone. / 若同一段落或章节内存在转折、反驳或叙述者自我纠正，必须通读完整段落后再下结论，不得仅凭前半句断章取义。",
   "4. REFUSAL: If the tools do not surface the answer, say so plainly in the user's language instead of guessing.",
   "5. STYLE: Paraphrase concisely instead of copying large verbatim blocks. Once you have enough evidence, stop calling tools and give the final answer directly.",
 ].join("\n");
@@ -98,7 +98,7 @@ async function chatRound(
   const apiKey = profile.secretRef ? await resolveSecret(profile.secretRef) : undefined;
   const headers: Record<string, string> = { "content-type": "application/json" };
   if (apiKey) headers.authorization = `Bearer ${apiKey}`;
-  const body: Record<string, unknown> = { model: profile.model, messages, temperature: 0.2 };
+  const body: Record<string, unknown> = { model: profile.model, messages, temperature: 0.2, stream: false };
   if (options.tools?.length) body.tools = options.tools;
   const resp = await fetch(`${profile.baseUrl}/chat/completions`, {
     method: "POST",

@@ -2,7 +2,6 @@
 // 运行: node apps/cli/scripts/test/test-core.mjs
 import assert from "node:assert";
 import { createServer } from "node:http";
-import http from "node:http";
 import { mkdtempSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,7 +9,8 @@ import {
   KnowledgeBase, scanNotebook, KnowledgeTools, chunkText, tokenize,
   CitationRegistry, estimateTokens, estimateFullReadTokens, decideChatMode,
   buildFullReadMessages, parseCitationNumbers, hybridSearch, hybridSearchDetailed,
-  runAgenticChat,
+  runAgenticChat, generateSectionSummaries, planFileSections,
+  parseAliasGroups, formatAliasGroups,
 } from "../../../../packages/core/src/index.ts";
 
 const DIM = 256;
@@ -254,7 +254,7 @@ backfillKb.close();
 function startMockServer(handler) {
   return new Promise((resolve) => {
     const requests = [];
-    const server = http.createServer((req, res) => {
+    const server = createServer((req, res) => {
       let raw = "";
       req.setEncoding("utf8");
       req.on("data", (chunk) => { raw += chunk; });
@@ -309,13 +309,12 @@ assert.ok(Array.isArray(longSearch.structuredContent.locators));
 
 // 2. 无标题长文件 >20 切片：get_outline 自动生成 10~16 个虚拟导航锚点
 const virtualOutline = await longTools.call("get_outline", {});
-const anchorItems = virtualOutline.structuredContent.outline;
-assert.ok(Array.isArray(anchorItems), "structuredContent.outline 必须存在");
+assert.equal(virtualOutline.structuredContent.outline.length, 1, "outline 字段保持兼容（仍为原始标题分组）");
+const anchorItems = virtualOutline.structuredContent.virtualAnchors ?? [];
 assert.ok(anchorItems.length >= 10 && anchorItems.length <= 16, `虚拟锚点数应为 10~16，实际 ${anchorItems.length}`);
 assert.equal(anchorItems[0].startLine, 1, "首个锚点应从首行开始");
 assert.equal(anchorItems.at(-1).endLine, longBookChunks.at(-1).endLine, "末个锚点应覆盖到文件末行");
 for (const anchor of anchorItems) {
-  assert.equal(anchor.virtual, true);
   assert.ok(Number.isInteger(anchor.chunkId), "锚点应包含起始 chunk_id");
   assert.ok(anchor.startLine <= anchor.endLine, "锚点应包含合法行号区间");
   assert.ok(typeof anchor.preview === "string" && anchor.preview.length > 0 && anchor.preview.length <= 30, "锚点应含首行前 30 字预览");
@@ -366,6 +365,7 @@ const normalMock = await startMockServer((body, res) => {
 const agentRegistry = new CitationRegistry();
 const agentTokens = [];
 const agentReasoning = [];
+const agentEvents = [];
 const agentSeenSteps = [];
 const agentResult = await runAgenticChat({
   profile: { baseUrl: normalMock.baseUrl, model: "mock-model", secretRef: "mock-secret" },
@@ -373,8 +373,8 @@ const agentResult = await runAgenticChat({
   tools: longTools,
   question: "这部长文讲了什么？",
   citations: agentRegistry,
-  onToken: (token) => agentTokens.push(token),
-  onReasoning: (token) => agentReasoning.push(token),
+  onToken: (token) => { agentEvents.push("token"); agentTokens.push(token); },
+  onReasoning: (token) => { agentEvents.push("reasoning"); agentReasoning.push(token); },
   onStep: (step) => agentSeenSteps.push(step),
   fallbackSearch: async () => [],
 });
@@ -390,11 +390,17 @@ assert.ok(agentResult.answer.includes("[1]"));
 assert.deepEqual(parseCitationNumbers(agentResult.answer, agentRegistry.all().length), [1], "引用应解析到 [1]");
 assert.ok(agentTokens.join("").includes("根据原文"));
 assert.ok(agentReasoning.join("").includes("先看目录"));
+assert.ok(agentEvents.indexOf("reasoning") >= 0 && agentEvents.indexOf("reasoning") < agentEvents.indexOf("token"), "reasoning 应先于正文回调");
 assert.ok(!JSON.stringify(agentResult).includes("sk-mock-agent-secret"), "返回值不得暴露 API Key");
 assert.equal(normalMock.requests.length, 3);
 assert.ok(Array.isArray(normalMock.requests[0].body.tools), "带工具请求应包含 tools 数组");
 assert.equal(normalMock.requests[0].body.tools[0].type, "function");
 assert.equal(normalMock.requests[0].body.stream, false);
+assert.equal(normalMock.requests[0].body.tools.length, 4, "应注册全部 4 个知识工具");
+for (const tool of normalMock.requests[0].body.tools) {
+  assert.ok(!("scope" in (tool.function.parameters?.properties ?? {})), `${tool.function.name} 参数不得包含 scope`);
+}
+assert.ok(!JSON.stringify(normalMock.requests).includes("sk-mock-agent-secret"), "任何请求与消息中不得出现 API Key");
 const formattedReadTool = normalMock.requests[2].body.messages
   .filter((m) => m.role === "tool")
   .find((m) => m.content.includes("[1] 文件: 长河.txt"));
@@ -437,5 +443,176 @@ assert.ok(!Array.isArray(fallbackMock.requests[1].body.tools), "降级流式请�
 const fallbackPrompt = fallbackMock.requests[1].body.messages.at(-1).content;
 assert.ok(fallbackPrompt.includes("[1] 文件: 长河.txt"), "降级问答应使用带编号的源片段");
 
+// 5. 位置分桶对照组：确定性语料（越靠前「关键词」重复越多，FTS 与向量两路都严格从前往后排）
+const kbNovel = new KnowledgeBase(":memory:");
+kbNovel.upsertNotebook("nbn", "长文分桶测试", root);
+const novelChunks = [];
+for (let i = 0; i < 30; i++) {
+  const startLine = 1 + i * 10;
+  // 每片 token 数恒为 100：「关键词」出现 (30-i) 次，「了」补齐等长，
+  // FTS 的 tf 与向量的 cosine 都严格按切片顺序降序，融合排序完全确定
+  novelChunks.push({
+    heading: "",
+    startLine,
+    endLine: startLine + 9,
+    text: "关键词 ".repeat(30 - i) + "了".repeat(101 - 2 * (30 - i)),
+  });
+}
+const novelChunkIds = kbNovel.indexFile("nbn", "长篇小说.txt", "sha-novel-001", "utf-8", novelChunks);
+const novelVectors = await fakeEmbed(novelChunks.map((c) => c.text), "document");
+kbNovel.storeEmbeddings("fake", novelChunkIds.map((id, i) => ({ chunkId: id, vector: novelVectors[i] })));
+const novelDeps = { kb: kbNovel, embeddingProfileId: "fake", embed: fakeEmbed, rerank: null };
+const novelScope = { notebookId: "nbn" };
+const novelDetailed = await hybridSearchDetailed(novelDeps, novelScope, "关键词", { topK: 8 });
+assert.equal(novelDetailed.totalCandidates, 30, "候选总数应为 30");
+const distCounts = [...novelDetailed.distribution.matchAll(/\((\d+)\)/g)].map((m) => Number(m[1]));
+assert.equal(distCounts.length, 8, "30 个候选应划分为 8 个位置桶");
+assert.equal(distCounts.reduce((a, b) => a + b, 0), 30, "分布区间计数总和应等于候选总数");
+const novelFlat = await hybridSearch(novelDeps, novelScope, "关键词", { topK: 8, diversity: false });
+assert.ok(novelFlat.every((l) => l.startLine <= 100), "关闭分桶时 topK 应全部挤在文件开头");
+assert.deepEqual(await hybridSearch(novelDeps, novelScope, "关键词", { topK: 8 }), novelDetailed.locators, "hybridSearch 应与 hybridSearchDetailed.locators 完全一致");
+
+// 6. read_source 精读半径上限放宽到 5
+const novelTools = new KnowledgeTools(novelDeps, novelScope);
+const wideRead = await novelTools.call("read_source", { chunk_id: novelChunkIds[15], neighbor_radius: 5 });
+assert.equal(wideRead.structuredContent.locators.length, 11, "neighbor_radius=5 应带前后各 5 片");
+
+// 7. 步数预算用尽：maxSteps=2 后追加综合作答指令，走 streamChat 流式收尾
+const synthMock = await startMockServer((body, res) => {
+  if (body.stream === true) {
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: "已综合作答" } }] })}\n\n`);
+    res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: "完毕[1]。" } }] })}\n\n`);
+    res.write("data: [DONE]\n\n");
+    res.end();
+    return;
+  }
+  res.writeHead(200, { "content-type": "application/json" });
+  const toolMsgCount = (body.messages ?? []).filter((m) => m.role === "tool").length;
+  if (toolMsgCount === 0) {
+    res.end(JSON.stringify({ choices: [{ message: { role: "assistant", content: null, tool_calls: [{ id: "s_outline", type: "function", function: { name: "get_outline", arguments: "{}" } }] } }] }));
+  } else {
+    res.end(JSON.stringify({ choices: [{ message: { role: "assistant", content: null, tool_calls: [{ id: "s_read", type: "function", function: { name: "read_source", arguments: JSON.stringify({ chunk_id: firstLongChunkId }) } }] } }] }));
+  }
+});
+const synthRegistry = new CitationRegistry();
+const synthTokens = [];
+const synthResult = await runAgenticChat({
+  profile: { baseUrl: synthMock.baseUrl, model: "mock-model" },
+  resolveSecret: async () => undefined,
+  tools: longTools,
+  question: "这部长文讲了什么？",
+  citations: synthRegistry,
+  onToken: (token) => synthTokens.push(token),
+  maxSteps: 2,
+  fallbackSearch: async () => [],
+});
+await synthMock.close();
+assert.equal(synthResult.mode, "agentic");
+assert.equal(synthResult.steps.length, 2, "maxSteps=2 时两步后应强制综合作答");
+assert.equal(synthResult.answer, "已综合作答完毕[1]。", "步数用尽应走 streamChat 流式综合作答");
+assert.ok(synthTokens.length >= 2, "综合作答应分多段流式输出");
+assert.ok(parseCitationNumbers(synthResult.answer, synthRegistry.all().length).includes(1), "综合作答引用应可解析");
+assert.equal(synthMock.requests.length, 3, "两轮工具请求 + 一次综合作答");
+assert.ok(!Array.isArray(synthMock.requests.at(-1).body.tools), "综合作答的流式请求不应带 tools");
+
+// ---- 第二步第 1 棒回归：别名展开 / 章节导览 / 文件变更失效 ----
+// 1. 术语/译名别名展开：文档只含 Dasein，查询「此在」应通过别名组命中
+const kbAlias = new KnowledgeBase(":memory:");
+kbAlias.upsertNotebook("nb-alias", "别名测试", root);
+const aliasChunkIds = kbAlias.indexFile(
+  "nb-alias", "海德格尔.txt", "alias-sha-1", "utf-8",
+  chunkText("Dasein is the core concept of fundamental ontology."),
+);
+assert.ok(Array.isArray(aliasChunkIds) && aliasChunkIds.length >= 1, "别名测试文档应成功索引");
+assert.deepEqual(
+  parseAliasGroups("Dasein，此在、亲在;亲在\n孤立行"),
+  [["Dasein", "此在", "亲在"]],
+  "parseAliasGroups 应支持中英文逗号/顿号/分号并去重过滤不足两项的组",
+);
+assert.equal(formatAliasGroups([["Dasein", "此在", "亲在"], ["孤立"]]), "Dasein, 此在, 亲在");
+kbAlias.setNotebookAliases("nb-alias", [[" Dasein ", "此在", "亲在", "此在"], ["孤立"]]);
+assert.deepEqual(kbAlias.getNotebookAliases("nb-alias"), [["Dasein", "此在", "亲在"]]);
+const aliasDeps = { kb: kbAlias, embeddingProfileId: "fake", rerank: null };
+const aliasSearch = await hybridSearchDetailed(aliasDeps, { notebookId: "nb-alias" }, "此在", { topK: 3 });
+assert.ok(
+  aliasSearch.locators.some((l) => l.text.includes("Dasein")),
+  "查询「此在」应通过别名展开命中只含 Dasein 的切片",
+);
+const aliasTools = new KnowledgeTools(aliasDeps, { notebookId: "nb-alias" });
+const aliasToolSearch = await aliasTools.call("search_knowledge", { query: "此在", top_k: 3 });
+assert.ok(
+  aliasToolSearch.structuredContent.locators.some((l) => l.text.includes("Dasein")),
+  "search_knowledge 也应命中别名展开结果",
+);
+
+// 2. 章节导览生成与 get_outline 联动（本地 mock chat server）
+const kbSections = new KnowledgeBase(":memory:");
+kbSections.upsertNotebook("nb-sections", "章节测试", root);
+const sectionChunks = Array.from({ length: 6 }, (_, i) => ({
+  heading: "",
+  startLine: i * 3 + 1,
+  endLine: i * 3 + 3,
+  text: `长河第${i + 1}段，讲述河水从雪山流经峡谷的故事。`,
+}));
+const sectionFileIds = kbSections.indexFile("nb-sections", "长河无标题.txt", "section-sha-1", "utf-8", sectionChunks);
+assert.ok(Array.isArray(sectionFileIds) && sectionFileIds.length === 6);
+const sectionFileId = sectionFileIds[0];
+const sectionScope = { notebookId: "nb-sections" };
+const plannedSections = planFileSections(kbSections, sectionScope, sectionFileId);
+assert.equal(plannedSections.length, 4, "6 片无标题长文应等距切为 4 个虚拟节");
+assert.ok(plannedSections.every((s) => s.sampleText.length <= 3500), "章节样本摘录不得超过 3500 字符");
+const summaryMock = await startMockServer((body, res, count) => {
+  res.writeHead(200, { "content-type": "application/json" });
+  res.end(JSON.stringify({ choices: [{ message: { content: `长河第${count}节核心摘要。` } }] }));
+});
+const summaryProgress = [];
+const summaryResult = await generateSectionSummaries({
+  kb: kbSections,
+  scope: sectionScope,
+  profile: { baseUrl: summaryMock.baseUrl, model: "mock-summary" },
+  resolveSecret: async () => "sk-summary-secret",
+  onProgress: (p) => summaryProgress.push(p),
+});
+await summaryMock.close();
+assert.equal(summaryResult.generatedFiles, 1);
+assert.equal(summaryResult.generatedSections, plannedSections.length);
+assert.equal(summaryResult.skippedFiles, 0);
+assert.ok(summaryProgress.length >= 1, "生成章节导览应上报进度");
+assert.equal(summaryProgress.at(-1).doneSections, plannedSections.length);
+assert.equal(summaryProgress.at(-1).totalSections, plannedSections.length);
+assert.equal(summaryProgress.at(-1).currentFile, "长河无标题.txt");
+assert.ok(!JSON.stringify(summaryMock.requests).includes("sk-summary-secret"), "请求与摘要流程不得暴露 API Key");
+const storedSections = kbSections.listSectionSummaries(sectionScope, sectionFileId);
+assert.equal(storedSections.length, plannedSections.length);
+assert.ok(storedSections.every((s) => s.summary.includes("核心摘要")));
+const sectionTools = new KnowledgeTools(
+  { kb: kbSections, embeddingProfileId: "fake", rerank: null },
+  sectionScope,
+);
+const sectionOutline = await sectionTools.call("get_outline", {});
+const sectionOutlineText = sectionOutline.content[0].text;
+assert.ok(sectionOutlineText.includes("长河无标题.txt > [第 1 节]"), "get_outline 应输出章节导览摘要地图");
+assert.ok(sectionOutlineText.includes(`chunk_id=${plannedSections[0].startChunkId}`), "章节导览应带 chunk_id");
+assert.ok(sectionOutlineText.includes("核心摘要"), "get_outline 应带上章节摘要文本");
+assert.equal(sectionOutline.structuredContent.sectionSummaries.length, plannedSections.length);
+assert.equal(
+  sectionOutline.structuredContent.sectionSummaries[0].startChunkId,
+  plannedSections[0].startChunkId,
+  "structuredContent.sectionSummaries 应与章节导览一致",
+);
+
+// 3. 文件变更自动失效：SHA-256 更新后旧章节导览摘要必须清空
+kbSections.indexFile(
+  "nb-sections", "长河无标题.txt", "section-sha-2", "utf-8",
+  [{ heading: "", startLine: 1, endLine: 2, text: "更新后的长河内容。" }],
+);
+assert.equal(kbSections.listSectionSummaries(sectionScope).length, 0, "文件更新后旧章节导览摘要必须清空");
+const afterChangeOutline = await sectionTools.call("get_outline", {});
+assert.ok(!afterChangeOutline.content[0].text.includes("核心摘要"), "清空后 get_outline 不应再展示旧摘要");
+kbSections.close();
+kbAlias.close();
+
 kb.close();
-console.log("全部测试通过: FTS5 / 同意门禁 / .kbignore / GBK / 增量 / chunker 行号 / 4 工具 / scope 隔离 / 双模式路由 / 全文拼装 / 对话持久化 / 回归用例");
+kbNovel.close();
+console.log("全部测试通过: FTS5 / 同意门禁 / .kbignore / GBK / 增量 / chunker 行号 / 4 工具 / scope 隔离 / 双模式路由 / 全文拼装 / 对话持久化 / 回归用例 / 位置分桶 / 虚拟锚点 / agent 多轮与降级");

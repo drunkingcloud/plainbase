@@ -13,7 +13,8 @@
       <div class="action-grid">
         <button id="pick-notebook">选择目录</button>
         <button id="rescan">重新扫描</button>
-        <button id="gen-insights" class="span-2">生成摘要与建议问题</button>
+        <button id="gen-insights">生成摘要与问题</button>
+        <button id="gen-sections" title="为长文档生成章节/虚拟节导览摘要，增强多步翻书宏观把握">生成章节导览</button>
       </div>
     </header>
     <p id="notebook-path" class="muted path-line" title="尚未选择目录">尚未选择目录</p>
@@ -66,6 +67,7 @@
     <label>API Key（留空保持不变）<input name="apiKey" type="password" autocomplete="off"></label>
     <label class="check"><input name="cloudConsent" type="checkbox"> 允许把本地文本发送到云端接口（embedding / rerank / chat / 摘要）</label>
     <label class="check"><input name="autoCheckUpdates" type="checkbox"> 启动时自动检查 GitHub Releases 更新</label>
+    <label>术语 / 译名 / 别名表（每行一组，逗号分隔，当前笔记本生效）<textarea name="aliasesText" rows="3" placeholder="例如：&#10;Dasein, 此在, 亲在&#10;理念, 理型, Form"></textarea></label>
     <div id="test-row">
       <button type="button" id="test-connection">测试连接</button>
       <span id="settings-test-summary" class="muted">仅发送 "ping"/"hi"，不上传笔记内容</span>

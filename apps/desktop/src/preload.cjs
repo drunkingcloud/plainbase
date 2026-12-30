@@ -8,6 +8,8 @@ contextBridge.exposeInMainWorld("kb", {
   scan: () => ipcRenderer.invoke("notebook:scan"),
   listSources: () => ipcRenderer.invoke("sources:list"),
   generateInsights: () => ipcRenderer.invoke("insights:generate"),
+  generateSections: () => ipcRenderer.invoke("sections:generate"),
+  onSectionsProgress: (cb) => ipcRenderer.on("sections:progress", (_e, progress) => cb(progress)),
   saveNote: (question, answer, citations) => ipcRenderer.invoke("note:save", question, answer, citations),
   readSource: (chunkId, radius) => ipcRenderer.invoke("source:read", chunkId, radius),
   ask: (question, allowedFileIds, conversationId, requestId) =>

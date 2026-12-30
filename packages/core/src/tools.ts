@@ -18,7 +18,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
   },
   {
     name: "get_outline",
-    description: "获取来源文件的标题大纲与起始行号。file_id 省略时返回全部文件大纲。无标题长文会附带等距虚拟导航锚点。",
+    description: "获取来源文件的章节导览摘要、标题大纲与起始行号。file_id 省略时返回全部文件大纲。无标题长文会附带等距虚拟导航锚点。",
     inputSchema: {
       type: "object",
       properties: { file_id: { type: "integer", description: "list_sources 返回的文件 id" } },
@@ -100,9 +100,33 @@ export class KnowledgeTools {
       case "get_outline": {
         const fileId = typeof args.file_id === "number" ? args.file_id : undefined;
         const outline = kb.outline(this.scope, fileId);
-        const anchorsByFile = this.virtualAnchors(outline);
+        const sectionSummaries = kb.listSectionSummaries(this.scope, fileId);
+        const summariesByFile = new Map<string, typeof sectionSummaries>();
+        for (const summary of sectionSummaries) {
+          const list = summariesByFile.get(summary.file) ?? [];
+          list.push(summary);
+          summariesByFile.set(summary.file, list);
+        }
+        const legacyOutline = outline.filter((o) => !summariesByFile.has(o.file));
+        const anchorsByFile = this.virtualAnchors(legacyOutline);
         const lines: string[] = [];
+        const emittedSummaryFiles = new Set<string>();
+        const pushSummaryLines = (summaries: typeof sectionSummaries) => {
+          for (const s of summaries) {
+            const headingPart = s.heading ? ` · ${s.heading}` : "";
+            lines.push(
+              `${s.file} > [第 ${s.sectionIndex + 1} 节${headingPart}] (chunk_id=${s.startChunkId}, L${s.startLine}-L${s.endLine}, ${s.chunkCount} 片) ${s.summary}`,
+            );
+          }
+        };
         for (const o of outline) {
+          const summaries = summariesByFile.get(o.file);
+          if (summaries) {
+            if (emittedSummaryFiles.has(o.file)) continue;
+            emittedSummaryFiles.add(o.file);
+            pushSummaryLines(summaries);
+            continue;
+          }
           lines.push(`${o.file} > ${o.heading || "(无标题)"} (L${o.startLine}, ${o.chunkCount} 片)`);
           const fileAnchors = anchorsByFile.get(o.file);
           if (fileAnchors?.length) {
@@ -112,8 +136,12 @@ export class KnowledgeTools {
             }
           }
         }
+        for (const [file, summaries] of summariesByFile) {
+          if (emittedSummaryFiles.has(file)) continue;
+          pushSummaryLines(summaries);
+        }
         const allAnchors = [...anchorsByFile.values()].flat();
-        return ok(lines.join("\n") || "无大纲。", { outline, virtualAnchors: allAnchors });
+        return ok(lines.join("\n") || "无大纲。", { outline, virtualAnchors: allAnchors, sectionSummaries });
       }
       case "search_knowledge": {
         const query = String(args.query ?? "").trim();

@@ -305,6 +305,22 @@ $("gen-insights").addEventListener("click", async () => {
   $("gen-insights").disabled = false;
 });
 
+window.kb.onSectionsProgress?.((p) => {
+  $("scan-status").textContent = `正在生成章节导览 ${p.doneSections}/${p.totalSections} 节：${p.currentFile}`;
+});
+
+$("gen-sections").addEventListener("click", async () => {
+  $("gen-sections").disabled = true;
+  $("scan-status").textContent = "正在规划并生成章节导览…";
+  try {
+    const res = await window.kb.generateSections();
+    $("scan-status").textContent = res.generatedSections
+      ? `已为 ${res.generatedFiles} 个文件生成 ${res.generatedSections} 节导览（跳过 ${res.skippedFiles} 个）。`
+      : "所有来源已有章节导览（或无可用来源）。";
+  } catch (err) { $("scan-status").textContent = String(err.message ?? err); }
+  $("gen-sections").disabled = false;
+});
+
 $("close-drawer").addEventListener("click", closeDrawer);
 
 document.addEventListener("keydown", (event) => {
@@ -394,6 +410,7 @@ $("open-settings").addEventListener("click", async () => {
   form.apiKey.value = "";
   form.cloudConsent.checked = config.cloudConsent;
   form.autoCheckUpdates.checked = config.autoCheckUpdates !== false;
+  form.aliasesText.value = config.aliasesText ?? "";
   $("settings-note").textContent = config.hasKey ? `已保存 API Key。${config.secretNote ?? ""}` : `尚未保存 API Key。${config.secretNote ?? ""}`;
   $("settings-test-result").textContent = "";
   $("settings-test-summary").textContent = '仅发送 "ping"/"hi"，不上传笔记内容';
@@ -458,6 +475,7 @@ $("save-settings").addEventListener("click", async (event) => {
     apiKey: nextApiKey,
     cloudConsent: nextCloudConsent,
     autoCheckUpdates: nextAutoCheckUpdates,
+    aliasesText: form.aliasesText.value,
   });
   dialog.close();
   if (!needsScan) {

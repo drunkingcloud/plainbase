@@ -11,6 +11,7 @@ export interface SearchOptions {
   neighborRadius?: number; // 命中片前后各带几片上下文，默认 0
   maxPerFile?: number; // 多文件检索时单文件第一轮最大占槽数
   diversity?: boolean; // 单文件命中按位置分桶轮询均衡，默认 true
+  aliasGroups?: string[][]; // 术语/译名别名组；缺省时从笔记本配置读取
 }
 
 export interface HybridSearchDetail {
@@ -90,8 +91,23 @@ export async function hybridSearchDetailed(
     : [];
   const ftsHits = deps.kb.ftsSearch(scope, query, candidateK);
 
+  // 术语/译名别名展开：查询命中任一组内词条时，对其余词条各补一次同 scope FTS 召回。
+  const aliasGroups = options.aliasGroups ?? deps.kb.getNotebookAliases(scope.notebookId);
+  const queryLower = query.toLowerCase();
+  const aliasHits: SourceLocator[][] = [];
+  for (const group of aliasGroups) {
+    const terms = group.map((t) => t.trim()).filter(Boolean);
+    if (terms.length < 2) continue;
+    if (!terms.some((term) => queryLower.includes(term.toLowerCase()))) continue;
+    for (const alias of terms) {
+      if (queryLower.includes(alias.toLowerCase())) continue;
+      const hits = deps.kb.ftsSearch(scope, alias, candidateK);
+      if (hits.length) aliasHits.push(hits);
+    }
+  }
+
   const fused = new Map<number, Candidate>();
-  for (const hits of [vectorHits, ftsHits]) {
+  for (const hits of [vectorHits, ftsHits, ...aliasHits]) {
     hits.forEach((locator, rank) => {
       const entry = fused.get(locator.chunkId) ?? { locator, rrf: 0 };
       entry.rrf += 1 / (60 + rank + 1);

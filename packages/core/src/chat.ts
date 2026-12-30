@@ -263,6 +263,7 @@ export async function completeChat(
   profile: ChatProfileLike,
   resolveSecret: SecretResolver,
   messages: { role: string; content: string }[],
+  options?: { signal?: AbortSignal },
 ): Promise<string> {
   const apiKey = profile.secretRef ? await resolveSecret(profile.secretRef) : undefined;
   const headers: Record<string, string> = { "content-type": "application/json" };
@@ -271,6 +272,7 @@ export async function completeChat(
     method: "POST",
     headers,
     body: JSON.stringify({ model: profile.model, messages, temperature: 0.2 }),
+    signal: options?.signal,
   });
   if (!resp.ok) throw new Error(`chat HTTP ${resp.status}: ${(await resp.text()).slice(0, 300)}`);
   const data = (await resp.json()) as { choices: { message: { content: string } }[] };

@@ -11,3 +11,4 @@ export * from "./tools.ts";
 export * from "./chat.ts";
 export * from "./agent.ts";
 export * from "./insights.ts";
+export * from "./sections.ts";

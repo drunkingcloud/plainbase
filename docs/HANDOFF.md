@@ -29,7 +29,8 @@ Windows 本地极简 RAG 知识库（仅 txt/md），全栈 TypeScript + Electro
 - 修复 `notebooks.name` UNIQUE 冲突（2026-12-30，Windows 真机 Live Bridge 首测发现）：`db.ts` 新增 `findNotebookIdByRootPath()`、`upsertNotebook()` 重名自动追加后缀；桌面端 `notebookId()` 优先复用同路径旧 `id`，保留历史数据；真机重启已验证复用 `id="test"` 且恢复对话。
 - 修复缺向量时增量扫描跳过不补算（2026-12-30，Windows 真机复测发现）：`db.ts` 新增 `missingEmbeddingChunks()`，`ingestion.ts` 在哈希未变时自动补算当前 `embeddingProfileId` 缺失的向量；`test-core.mjs` 回归已过，待桌面端重启后点「重新扫描」补齐 534 片向量。
 - 桌面端设置页优化（2026-12-30）：按需重扫（只改 `chatModel` / `rerankModel` / `fullReadMaxTokens` / `autoCheckUpdates` 不再触发扫描）；新增「测试连接」按钮并行探测 embedding / rerank / chat（15s 超时、仅发 `"ping"`/`"hi"`、不暴露 Key）。
-- 泛用长文本阅读与多步翻书模式（Step 1，2026-12-30）：`retrieval.ts` 新增单文件位置分桶均衡（Order-Bucket）与 `hybridSearchDetailed()` 分布提示；`tools.ts` 新增无标题长文件虚拟导航锚点并将 `read_source` 半径上限放宽至 5；新增 `packages/core/src/agent.ts`（`runAgenticChat`，最多 4 轮、24,000 字符预算、实时注册 `CitationRegistry`、不支持 `tools` 自动降级为单轮混合检索）；桌面端接入 `chat:step` 实时进度与可折叠「翻书轨迹」UI。5 套离线测试与语法检查全过；桌面端真机实测多步翻书效果待验收。
+- 泛用长文本阅读与多步翻书模式（Step 1，2026-12-30）：`retrieval.ts` 新增单文件位置分桶均衡（Order-Bucket）与 `hybridSearchDetailed()` 分布提示；`tools.ts` 新增无标题长文件虚拟导航锚点并将 `read_source` 半径上限放宽至 5；新增 `packages/core/src/agent.ts`（`runAgenticChat`，最多 4 轮、24,000 字符预算、实时注册 `CitationRegistry`、不支持 `tools` 自动降级为单轮混合检索）；桌面端接入 `chat:step` 实时进度与可折叠「翻书轨迹」UI，已真机 `DeepSeek-V3.2` 验证跑通。
+- 泛用章节导览索引与术语/译名/别名表（Step 2，2026-12-30）：`db.ts` 新增 `section_summaries` 表（变更自动失效）与 `notebooks.aliases_json`；新增 `packages/core/src/sections.ts`（按标题或虚拟节生成泛用章节导览）；`get_outline` 优先展示章节导览、`retrieval.ts` 自动展开术语/译名/别名、`agent.ts` 加强同段转折/自我纠正阅读提示；桌面端新增「生成章节导览」按钮与设置页术语/别名表输入框。5 套离线测试与语法检查全过；桌面端真机实测待验收。
 - `v0.1.0` GitHub Actions Windows 打包已成功（Run `#52747747885`，已上传 NSIS / Portable / `latest.yml`，当前为 Draft 草稿状态待 Publish）。
 - 尚未做：30 题正式评测、Windows 真机验证、在 Windows 上跑 npm run dist:win 出 NSIS/portable 并验证凭据管理器真机读写（Linux VM 交叉构建已实测失败：缺 wine 且只装了 linux 版 keyring .node，Windows 上 npm install 会装 win32 版，故必须在 Windows 构建）。pnpm 未在 VM 安装（desktop 用 npm）。
 

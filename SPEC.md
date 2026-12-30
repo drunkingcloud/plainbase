@@ -51,7 +51,7 @@ embedding / rerank / chat 分别可配，支持 Ollama 本地或硅基流动等 
 - 全文拼装：按 chunk 切段覆盖全部行（标题/空行等间隙并入其后一片，不丢行），逐行带 `L<行号>` 标记，段首为 CitationRegistry 分配的 `[N]`；引用单位仍是 chunk，点击跳原文行为与检索模式一致。
 - 文件缺失或 SHA-256 与索引不一致（改过未重扫）→ 退回非全文模式并在界面注明原因，避免引用坐标对不上原文。
 - 多步翻书引擎（`agent.ts`）：复用锁死当前勾选 `scope` 的 4 个只读工具（`list_sources` / `get_outline` / `search_knowledge` / `read_source`），最多 4 轮工具调用、累计原文预算 24,000 字符；每片已读原文实时注册进 `CitationRegistry` 并带 `[N]` 编号，支持 `AbortSignal` 中断与界面可折叠「翻书轨迹」；若接口返回不支持 `tools` 则自动降级到单轮混合检索。
-- 泛用长文本检索增强：单文件候选超过 `topK` 时按行号做 5–8 个位置桶轮询均衡（Order-Bucket `diversity`）并附带命中分布提示；无 Markdown 标题且超过 20 片的长文件在 `get_outline` 中自动生成等距虚拟导航锚点；`read_source` 的 `neighbor_radius` 上限放宽至 5。
+- 泛用长文本检索增强：单文件候选超过 `topK` 时按行号做 5–8 个位置桶轮询均衡（Order-Bucket `diversity`）并附带命中分布提示；无 Markdown 标题且超过 20 片的长文件在 `get_outline` 中自动生成等距虚拟导航锚点；`read_source` 的 `neighbor_radius` 上限放宽至 5；可选按需生成泛用「章节导览摘要」（`section_summaries` 表，文件变更自动失效，受云端同意门禁保护）并在 `get_outline` 优先展示；支持按笔记本配置泛用「术语/译名/别名表」（`notebooks.aliases_json`），检索时自动做同 `scope` FTS 展开。
 - 界面常驻模式徽标：勾选变化即重新估算，显示当前模式（`全文直读` / `多步翻书` / `混合检索`）与估算/上限；每条回答带模式标签。
 - 混合检索管线：向量 + FTS5 bigram 双路召回 → RRF 融合 → 可选 rerank → 位置分桶/多文件均衡 → 邻片扩展 → token 预算拼装；检索片段紧贴当轮用户消息，不破坏 prompt cache 前缀。
 - 至少勾选 1 篇来源才可提问；勾选为空时禁用提问并提示「请先在左侧勾选至少一个来源文件」（空勾选不得退化为整库全选，防 AI 笔记隔离被击穿）。

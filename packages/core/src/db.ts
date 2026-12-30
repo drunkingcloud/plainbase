@@ -37,6 +37,19 @@ CREATE TABLE IF NOT EXISTS chunks (
 );
 CREATE INDEX IF NOT EXISTS idx_chunks_file ON chunks(file_id, seq);
 CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(body);
+CREATE TABLE IF NOT EXISTS section_summaries (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+  section_index INTEGER NOT NULL,
+  heading TEXT NOT NULL DEFAULT '',
+  start_chunk_id INTEGER NOT NULL,
+  start_line INTEGER NOT NULL,
+  end_line INTEGER NOT NULL,
+  chunk_count INTEGER NOT NULL,
+  summary TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  UNIQUE(file_id, section_index)
+);
 CREATE TABLE IF NOT EXISTS embeddings (
   chunk_id INTEGER NOT NULL REFERENCES chunks(id) ON DELETE CASCADE,
   profile_id TEXT NOT NULL,
@@ -116,6 +129,9 @@ export class KnowledgeBase {
     if (!convCols.some((c) => c.name === "updated_at")) {
       this.db.exec("ALTER TABLE conversations ADD COLUMN updated_at TEXT");
     }
+    try {
+      this.db.exec("ALTER TABLE notebooks ADD COLUMN aliases_json TEXT NOT NULL DEFAULT '[]'");
+    } catch { /* 重复列错误：列已存在时忽略 */ }
   }
 
   close(): void { this.db.close(); }
@@ -218,6 +234,7 @@ export class KnowledgeBase {
         fileId = existing.id;
         const old = this.db.prepare("SELECT id FROM chunks WHERE file_id = ?").all(fileId) as { id: number }[];
         for (const { id } of old) this.db.prepare("DELETE FROM chunks_fts WHERE rowid = ?").run(id);
+        this.db.prepare("DELETE FROM section_summaries WHERE file_id = ?").run(fileId);
         this.db.prepare("DELETE FROM chunks WHERE file_id = ?").run(fileId);
         this.db.prepare(
           "UPDATE files SET sha256 = ?, encoding = ?, char_count = ?, summary = NULL, suggested_questions = NULL, indexed_at = datetime('now') WHERE id = ?",
@@ -306,6 +323,115 @@ export class KnowledgeBase {
     if (!this.listFiles(scope).some((f) => f.id === fileId)) return [];
     const rows = this.db.prepare("SELECT id FROM chunks WHERE file_id = ? ORDER BY seq").all(fileId) as { id: number }[];
     return rows.map((r) => this.locator(r.id)).filter((x): x is SourceLocator => x !== null);
+  }
+
+  // 按 seq 升序返回 scope 内指定文件的全部切片，供章节切分使用。
+  listFileChunksOrdered(scope: Scope, fileId: number): SourceLocator[] {
+    if (!this.scopeFileIds(scope).includes(fileId)) return [];
+    const rows = this.db.prepare("SELECT id FROM chunks WHERE file_id = ? ORDER BY seq").all(fileId) as { id: number }[];
+    return rows.map((r) => this.locator(r.id)).filter((x): x is SourceLocator => x !== null);
+  }
+
+  replaceSectionSummaries(
+    fileId: number,
+    sections: {
+      sectionIndex: number; heading: string; startChunkId: number;
+      startLine: number; endLine: number; chunkCount: number; summary: string;
+    }[],
+  ): void {
+    this.db.exec("BEGIN");
+    try {
+      this.db.prepare("DELETE FROM section_summaries WHERE file_id = ?").run(fileId);
+      const stmt = this.db.prepare(
+        `INSERT INTO section_summaries
+         (file_id, section_index, heading, start_chunk_id, start_line, end_line, chunk_count, summary, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      const now = Date.now();
+      for (const s of sections) {
+        stmt.run(
+          fileId, s.sectionIndex, s.heading, s.startChunkId,
+          s.startLine, s.endLine, s.chunkCount, s.summary, now,
+        );
+      }
+      this.db.exec("COMMIT");
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+
+  listSectionSummaries(scope: Scope, fileId?: number): {
+    fileId: number; file: string; sectionIndex: number; heading: string;
+    startChunkId: number; startLine: number; endLine: number; chunkCount: number; summary: string;
+  }[] {
+    const ids = this.scopeFileIds(scope).filter((id) => fileId === undefined || id === fileId);
+    if (!ids.length) return [];
+    const placeholders = ids.map(() => "?").join(",");
+    const rows = this.db.prepare(
+      `SELECT ss.file_id, f.rel_path, ss.section_index, ss.heading, ss.start_chunk_id,
+              ss.start_line, ss.end_line, ss.chunk_count, ss.summary
+       FROM section_summaries ss JOIN files f ON f.id = ss.file_id
+       WHERE ss.file_id IN (${placeholders})
+       ORDER BY f.rel_path, ss.section_index`,
+    ).all(...ids) as Record<string, unknown>[];
+    return rows.map((r) => ({
+      fileId: Number(r.file_id),
+      file: String(r.rel_path),
+      sectionIndex: Number(r.section_index),
+      heading: String(r.heading),
+      startChunkId: Number(r.start_chunk_id),
+      startLine: Number(r.start_line),
+      endLine: Number(r.end_line),
+      chunkCount: Number(r.chunk_count),
+      summary: String(r.summary),
+    }));
+  }
+
+  getNotebookAliases(notebookId: string): string[][] {
+    const row = this.db.prepare("SELECT aliases_json FROM notebooks WHERE id = ?").get(notebookId) as
+      { aliases_json: string } | undefined;
+    if (!row?.aliases_json) return [];
+    try {
+      const parsed = JSON.parse(row.aliases_json) as unknown;
+      if (!Array.isArray(parsed)) return [];
+      const groups: string[][] = [];
+      for (const rawGroup of parsed) {
+        if (!Array.isArray(rawGroup)) continue;
+        const seen = new Set<string>();
+        const cleaned: string[] = [];
+        for (const item of rawGroup) {
+          if (typeof item !== "string") continue;
+          const term = item.trim();
+          if (!term || seen.has(term)) continue;
+          seen.add(term);
+          cleaned.push(term);
+        }
+        if (cleaned.length >= 2) groups.push(cleaned);
+      }
+      return groups;
+    } catch {
+      return [];
+    }
+  }
+
+  setNotebookAliases(notebookId: string, groups: string[][]): void {
+    const normalized: string[][] = [];
+    for (const group of groups) {
+      if (!Array.isArray(group)) continue;
+      const seen = new Set<string>();
+      const cleaned: string[] = [];
+      for (const item of group) {
+        if (typeof item !== "string") continue;
+        const term = item.trim();
+        if (!term || seen.has(term)) continue;
+        seen.add(term);
+        cleaned.push(term);
+      }
+      if (cleaned.length >= 2) normalized.push(cleaned);
+    }
+    this.db.prepare("UPDATE notebooks SET aliases_json = ? WHERE id = ?")
+      .run(JSON.stringify(normalized), notebookId);
   }
 
   // 只读辅助：文件在 scope 内时返回全部切片的导航元数据（行号 + 首行预览），

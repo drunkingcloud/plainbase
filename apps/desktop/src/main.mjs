@@ -20,7 +20,8 @@ const {
   CitationRegistry, buildGroundedMessages, buildFullReadMessages,
   estimateFullReadTokens, decideChatMode, decodeText, normalizeNewlines,
   parseCitationNumbers, streamChat, generateInsight, saveAnswerAsNote,
-  KnowledgeTools, runAgenticChat,
+  KnowledgeTools, runAgenticChat, generateSectionSummaries,
+  parseAliasGroups, formatAliasGroups,
 } = await import(pathToFileURL(coreEntry).href);
 
 const DEFAULT_CONFIG = {
@@ -210,14 +211,18 @@ function registerIpc() {
   const configView = () => ({
     ...config, hasKey: Boolean(apiKey), fts5: kb.assertFts5(),
     secretBackend: secretStore.backend, secretNote: secretStore.note,
+    aliasesText: formatAliasGroups(kb.getNotebookAliases(notebookId())),
   });
   ipcMain.handle("config:get", configView);
   ipcMain.handle("config:set", (_e, next) => {
-    const { apiKey: newKey, ...rest } = next;
+    const { apiKey: newKey, aliasesText, ...rest } = next;
     config = { ...config, ...rest };
     if (typeof newKey === "string" && newKey) {
       apiKey = newKey;
       legacyKeyEncrypted = secretStore.save(newKey);
+    }
+    if (typeof aliasesText === "string") {
+      kb.setNotebookAliases(notebookId(), parseAliasGroups(aliasesText));
     }
     saveConfig();
     return configView();
@@ -318,6 +323,20 @@ function registerIpc() {
       done++;
     }
     return { generated: done };
+  });
+  ipcMain.handle("sections:generate", async (event) => {
+    assertCloudConsent();
+    const deps = modelDeps();
+    const nbId = notebookId();
+    const nonAiIds = kb.listFiles({ notebookId: nbId }).filter((f) => !f.isAiNote).map((f) => f.id);
+    if (!nonAiIds.length) return { generatedFiles: 0, generatedSections: 0, skippedFiles: 0 };
+    return generateSectionSummaries({
+      kb,
+      scope: { notebookId: nbId, allowedFileIds: nonAiIds },
+      profile: { baseUrl: config.baseUrl, model: config.chatModel, secretRef: "main" },
+      resolveSecret: deps.resolveSecret,
+      onProgress: (progress) => event.sender.send("sections:progress", progress),
+    });
   });
   ipcMain.handle("note:save", async (_e, question, answer, citations) =>
     saveAnswerAsNote(kb, notebookId(), config.notebookPath, question, answer, citations));
