@@ -543,4 +543,52 @@ $("new-chat").addEventListener("click", async () => {
   await refreshHistorySelect();
 });
 
+window.kb.onBridgeCommand?.(async ({ callId, action, payload }) => {
+  try {
+    let result = { ok: true };
+    if (action === "get_ui_state") {
+      result = {
+        conversationId,
+        currentRequestId,
+        checkedFileIds: getCheckedFileIds(),
+        modeBadge: $("mode-badge").textContent,
+        scanStatus: $("scan-status").textContent,
+        drawerOpen: document.body.classList.contains("drawer-open"),
+        messageCount: document.querySelectorAll("#messages .msg").length,
+        lastError: document.querySelector("#messages .msg.error:last-of-type")?.textContent ?? null,
+      };
+    } else if (action === "refresh") {
+      await refreshConfig();
+      await refreshSources();
+      await refreshHistorySelect();
+      result = { refreshed: true };
+    } else if (action === "new_chat") {
+      $("new-chat").click();
+      result = { triggered: true };
+    } else if (action === "switch_conversation") {
+      const id = Number(payload?.conversation_id ?? payload?.id);
+      if (!id) throw new Error("缺少 conversation_id");
+      const conv = await window.kb.getConversation(id);
+      if (!conv) throw new Error(`对话 ${id} 不存在`);
+      renderConversation(conv);
+      await refreshHistorySelect();
+      result = { conversationId: id, messageCount: conv.messages.length };
+    } else if (action === "ask") {
+      const q = String(payload?.question ?? "").trim();
+      if (!q) throw new Error("缺少 question");
+      $("question").value = q;
+      $("ask-form").requestSubmit();
+      result = { submitted: true, question: q };
+    } else if (action === "close_drawer") {
+      closeDrawer();
+      result = { closed: true };
+    } else {
+      throw new Error(`未知渲染层动作: ${action}`);
+    }
+    window.kb.replyBridgeResult(callId, result, null);
+  } catch (err) {
+    window.kb.replyBridgeResult(callId, null, String(err?.message ?? err));
+  }
+});
+
 refreshConfig().then(refreshSources).then(restoreConversation);

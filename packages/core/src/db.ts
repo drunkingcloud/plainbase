@@ -131,6 +131,48 @@ export class KnowledgeBase {
     ).run(id, name, rootPath);
   }
 
+  listNotebooks(): {
+    id: string; name: string; rootPath: string; cloudIndexingConsent: boolean;
+    fileCount: number; chunkCount: number; embeddingCount: number;
+  }[] {
+    const rows = this.db.prepare(`
+      SELECT n.id, n.name, n.root_path, n.cloud_indexing_consent,
+        (SELECT COUNT(*) FROM files f WHERE f.notebook_id = n.id) AS file_count,
+        (SELECT COUNT(*) FROM chunks c JOIN files f ON f.id = c.file_id WHERE f.notebook_id = n.id) AS chunk_count,
+        (SELECT COUNT(*) FROM embeddings e JOIN chunks c ON c.id = e.chunk_id JOIN files f ON f.id = c.file_id WHERE f.notebook_id = n.id) AS embedding_count
+      FROM notebooks n ORDER BY n.created_at DESC
+    `).all() as Record<string, unknown>[];
+    return rows.map((r) => ({
+      id: String(r.id),
+      name: String(r.name),
+      rootPath: String(r.root_path),
+      cloudIndexingConsent: Number(r.cloud_indexing_consent) === 1,
+      fileCount: Number(r.file_count),
+      chunkCount: Number(r.chunk_count),
+      embeddingCount: Number(r.embedding_count),
+    }));
+  }
+
+  getStats(): {
+    notebookCount: number; fileCount: number; chunkCount: number;
+    embeddingCount: number; conversationCount: number; messageCount: number;
+  } {
+    const count = (sql: string) => Number((this.db.prepare(sql).get() as { n: number }).n);
+    return {
+      notebookCount: count("SELECT COUNT(*) AS n FROM notebooks"),
+      fileCount: count("SELECT COUNT(*) AS n FROM files"),
+      chunkCount: count("SELECT COUNT(*) AS n FROM chunks"),
+      embeddingCount: count("SELECT COUNT(*) AS n FROM embeddings"),
+      conversationCount: count("SELECT COUNT(*) AS n FROM conversations"),
+      messageCount: count("SELECT COUNT(*) AS n FROM messages"),
+    };
+  }
+
+  deleteConversation(conversationId: number): boolean {
+    const info = this.db.prepare("DELETE FROM conversations WHERE id = ?").run(conversationId);
+    return Number(info.changes) > 0;
+  }
+
   setCloudIndexingConsent(notebookId: string, consent: boolean): void {
     this.db.prepare("UPDATE notebooks SET cloud_indexing_consent = ? WHERE id = ?").run(consent ? 1 : 0, notebookId);
   }

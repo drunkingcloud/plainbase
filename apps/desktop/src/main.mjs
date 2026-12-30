@@ -8,6 +8,7 @@ import { basename, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createSecretStore, loadKeyringEntry } from "./secret-store.mjs";
 import { createUpdater } from "./updater.mjs";
+import { createLiveBridge } from "./bridge.mjs";
 
 // core 定位：开发期用仓库内 packages/core；打包后 core 经 extraResources 放在 resources/core。
 // .ts 靠 Node 24 type stripping 直接运行（core 只用 erasable 语法）。
@@ -36,6 +37,28 @@ const DEFAULT_CONFIG = {
 let win;
 let kb;
 let updater;
+let bridge;
+const runtimeLogs = [];
+const pendingBridgeCalls = new Map();
+let bridgeSeq = 0;
+
+function pushRuntimeLog(level, source, message) {
+  runtimeLogs.push({ ts: new Date().toISOString(), level, source, message: String(message ?? "") });
+  if (runtimeLogs.length > 200) runtimeLogs.shift();
+}
+
+function callRenderer(action, payload = {}) {
+  if (!win || win.isDestroyed()) return Promise.reject(new Error("桌面端窗口不可用"));
+  const callId = `b_${++bridgeSeq}`;
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      pendingBridgeCalls.delete(callId);
+      reject(new Error(`渲染层响应超时: ${action}`));
+    }, 5000);
+    pendingBridgeCalls.set(callId, { resolve, reject, timer });
+    win.webContents.send("bridge:command", { callId, action, payload });
+  });
+}
 let config = { ...DEFAULT_CONFIG };
 let apiKey = process.env.KB_API_KEY ?? "";
 const secretStore = createSecretStore({ keyringEntry: loadKeyringEntry(), safeStorage });
@@ -46,7 +69,9 @@ function configPath() { return join(app.getPath("userData"), "config.json"); }
 function logPath() { return join(app.getPath("userData"), "plainbase.log"); }
 // 错误落盘：界面只显示摘要，完整堆栈进日志，用户可把日志发给开发者排查。
 function logError(context, err) {
-  const line = `[${new Date().toISOString()}] ${context}: ${err?.stack ?? err}\n`;
+  const detail = err?.stack ?? err;
+  const line = `[${new Date().toISOString()}] ${context}: ${detail}\n`;
+  pushRuntimeLog("error", "main", `${context}: ${detail}`);
   try { appendFileSync(logPath(), line); } catch { /* 日志写失败不掩盖原错误 */ }
   console.error(context, err);
 }
@@ -306,6 +331,14 @@ function registerIpc() {
   ipcMain.handle("update:download", () => updater.download());
   ipcMain.handle("update:install", () => updater.install());
   ipcMain.handle("update:open", () => updater.openReleases());
+  ipcMain.on("bridge:reply", (_e, { callId, result, error }) => {
+    const pending = pendingBridgeCalls.get(callId);
+    if (!pending) return;
+    clearTimeout(pending.timer);
+    pendingBridgeCalls.delete(callId);
+    if (error) pending.reject(new Error(error));
+    else pending.resolve(result);
+  });
 }
 
 app.whenReady().then(() => {
@@ -330,6 +363,11 @@ app.whenReady().then(() => {
       sandbox: true,
     },
   });
+  win.webContents.on("console-message", (_e, level, message, line, sourceId) => {
+    if (level >= 2) {
+      pushRuntimeLog(level >= 3 ? "error" : "warn", "renderer", `${message} (${sourceId}:${line})`);
+    }
+  });
   win.webContents.setWindowOpenHandler(({ url }) => {
     if (/^https?:\/\//.test(url)) shell.openExternal(url);
     return { action: "deny" };
@@ -348,9 +386,65 @@ app.whenReady().then(() => {
       updater.check({ silent: true });
     });
   }
+  const bridgePort = Number(process.env.PLAINBASE_BRIDGE_PORT ?? 18769) || 18769;
+  bridge = createLiveBridge({
+    userDataDir: app.getPath("userData"),
+    port: bridgePort,
+    getState: async () => {
+      let ui = null;
+      try { ui = await callRenderer("get_ui_state"); } catch { /* 页面未就绪 */ }
+      return {
+        pid: process.pid,
+        isPackaged: app.isPackaged,
+        notebookId: notebookId(),
+        notebookPath: config.notebookPath,
+        baseUrl: config.baseUrl,
+        embedModel: config.embedModel,
+        rerankModel: config.rerankModel,
+        chatModel: config.chatModel,
+        cloudConsent: config.cloudConsent,
+        hasKey: Boolean(apiKey),
+        fts5: kb.assertFts5(),
+        activeChatCount: activeChats.size,
+        uptimeSec: Math.round(process.uptime()),
+        dbPath: dbPath(),
+        logPath: logPath(),
+        ui,
+      };
+    },
+    getLogs: async (limit) => {
+      const merged = runtimeLogs.slice(-limit);
+      return merged;
+    },
+    onAction: async (action, body) => {
+      if (action === "scan") {
+        const scan = await scanCurrent();
+        try { await callRenderer("refresh"); } catch { /* ignore */ }
+        return scan;
+      }
+      if (action === "abort") {
+        const reqId = body?.requestId;
+        if (reqId && activeChats.has(reqId)) {
+          activeChats.get(reqId)?.abort();
+          return { aborted: true, requestId: reqId };
+        }
+        for (const [id, ctrl] of activeChats.entries()) ctrl.abort();
+        return { aborted: true, count: activeChats.size };
+      }
+      return callRenderer(action, body);
+    },
+  });
+  bridge.start().then(({ port }) => {
+    console.info(`[bridge] listening on http://127.0.0.1:${port}`);
+  }).catch((err) => logError("Live Bridge 启动失败", err));
+});
+
+app.on("before-quit", () => {
+  bridge?.close().catch(() => {});
 });
 
 app.on("window-all-closed", () => {
+  bridge?.close().catch(() => {});
   kb?.close();
   if (process.platform !== "darwin") app.quit();
 });
