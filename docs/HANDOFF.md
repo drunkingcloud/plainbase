@@ -24,6 +24,15 @@ Windows 本地极简 RAG 知识库（仅 txt/md），全栈 TypeScript + Electro
 - keyring 正式接线 + 打包配置已落地（2026-12-30，Li 选定）：桌面端 API Key 优先存系统凭据管理器（@napi-rs/keyring 2.1.3，原生模块预编译 .node），不可用时回退 safeStorage 加密落盘，双不可用仅内存并注明；旧 safeStorage 密文自动迁移到 keyring 并清 config 密文；设置页显示存储后端，Key 不进配置明文/日志。secret-store 逻辑抽为 apps/desktop/src/secret-store.mjs 并有离线测试（正常/迁移/回退/双不可用）。打包：electron-builder 26.18，appId com.plainbase.app、productName Plainbase、asar + asarUnpack（**/*.node 与 @napi-rs/**）、core 经 extraResources 放 resources/core（主进程按 app.isPackaged 动态定位 import，开发期仍用仓库相对路径）、Windows 目标 NSIS + portable、占位图标 build/icon.png。Linux VM 实测：electron-builder --linux dir 产物验证 asarUnpack 解出 keyring .node、resources/core 齐全，打包应用 xvfb 启动冒烟通过（本机无 secret service，keyring 走回退不崩，kb.db 正常建）。electron 移到 devDependencies（builder 要求）。release/ 已入 .gitignore。
 - 尚未做：30 题正式评测、官方 MCP SDK 替换手写传输层、Windows 真机验证、在 Windows 上跑 npm run dist:win 出 NSIS/portable 并验证凭据管理器真机读写（Linux VM 交叉构建已实测失败：缺 wine 且只装了 linux 版 keyring .node，Windows 上 npm install 会装 win32 版，故必须在 Windows 构建）。pnpm 未在 VM 安装（desktop 用 npm）。
 
+- 文档体系已补齐（2026-12-30，Li 批准整套方案）：SPEC.md（单一事实源）、docs/architecture.md、CHANGELOG.md、LICENSE（MIT，版权人 Li）、docs/pitfalls.md（13 条踩坑）、ROADMAP.md；README 补文档导航。核对发现：`--serve` HTTP 入口尚未实现（PROJECT.md 形态描述与实现不一致），SPEC/ROADMAP 已如实标注为规划项，PROJECT.md 待修正或保留为目标形态说明。
+
+## 文档维护纪律
+
+- 功能变更同一次提交内同步更新 SPEC.md + CHANGELOG.md + 本 HANDOFF，三者不脱节。
+- 踩坑（假设被实测推翻）追加 docs/pitfalls.md，注明来源报告与日期。
+- 方向变化更新 ROADMAP.md；决策理由记 docs/design-decisions.md。
+- 每次推送 GitHub 前核对文档与代码一致，未验证项如实标注，不把规划写成已实现。
+
 ## 下一步
 
 1. Li 在 Windows 上用真实 50–100 篇 md/txt 跑 Spike 1（脚本支持传语料目录），确认编码与召回；同时准备 30 题评测集。

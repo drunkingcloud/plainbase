@@ -55,6 +55,16 @@ node apps/desktop/scripts/test-secret-store.mjs
 
 覆盖 FTS5、云端同意门禁、`.kbignore`、GBK 解码、增量索引、chunker 行号、四个 MCP 工具与 scope 隔离。
 
+## 文档
+
+- [SPEC.md](SPEC.md) — 规格书（单一事实源：定位、硬性要求、双模式、引用契约、隐私、评测门禁）
+- [docs/architecture.md](docs/architecture.md) — 架构：一库三入口、模块职责、数据流、schema、打包
+- [docs/design-decisions.md](docs/design-decisions.md) — 设计决策记录（为什么这么选）
+- [docs/pitfalls.md](docs/pitfalls.md) — 踩坑记录（以为 → 实测 → 对策）
+- [ROADMAP.md](ROADMAP.md) — 路线图（Now / Next / Later / Non-goals）
+- [CHANGELOG.md](CHANGELOG.md) — 变更日志
+- [LICENSE](LICENSE) — MIT
+
 ## 状态
 
 阶段二首版：引擎与三栏客户端已通，真实语料（35 万字符小说）检索与引用验证通过。全文直读双模式、对话持久化、keyring 接线与打包配置已落地（Linux 打包产物冒烟通过）；待办：Windows 真机验证与在 Windows 上出 NSIS/portable 安装包、30 题正式评测。详见 `docs/HANDOFF.md`。
