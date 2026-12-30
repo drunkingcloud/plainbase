@@ -19,6 +19,7 @@ Windows 本地极简 RAG 知识库（仅 txt/md），全栈 TypeScript + Electro
 - 同 7 题换 Qwen3-32B 对话模型重跑（检索复用）：引用格式全部规范、搭车游戏误拒答消失、回答明显更丰满、拒答仍正确；但英文问题仍有两题用中文答（语言跟随不稳，疑与中文拒答话术在系统提示词中有关，待提示词调优验证）；总耗时约 4 分钟 vs 7B 的约半分钟量级，思考型模型延迟是代价。报告 output/epub-test/report-qwen3-32b.md。
 - 阶段二 Electron 客户端首版已落地（2026-12-30，Li 选定进阶段二）：Electron 45.8.3 实测内置 Node v24.24.0 且 ENABLE_FTS5 可用（版本门禁通过）。apps/desktop 三栏界面（来源勾选/流式对话/原文抽屉），主进程进程内直调 core，CitationRegistry 统一编号、引用容错解析（[N1] 等漂移）、点击引用跳原文高亮命中片；模型设置页三槽位可配，Key 开发期经 safeStorage 加密落盘；默认搭配硅基流动 Qwen3-Embedding-0.6B + Qwen3-Reranker-0.6B + Qwen3-32B。core 新增 chat.ts（源锚定提示词/注册表/流式对话）。无头冒烟：xvfb 下启动 15 秒无 JS 错误（仅 dbus 噪声）。尚未在 Windows 真机运行验证。
 - Notebook 体验闭环已补（2026-12-30）：来源摘要 + 建议问题生成（core insights.ts，JSON 容错解析，写回 files.summary/suggested_questions，左栏展示、点问题直接提问）、回答存为笔记（notes/ 下 .md 含引用定位，索引标记 is_ai_note 且默认不勾选）。离线测试通过；真实 API 用 Qwen2.5-7B 对小说第一章生成摘要实测 JSON 格式成立（小模型摘要细节有误，正式档用强模型）。
+- 项目定名 Plainbase 并已推送 GitHub 公开仓库（2026-12-30，Li 选定公开）：https://github.com/drunkingcloud/plainbase ，main 分支 41 个文件，提交 6d9c21f（其前有 GitHub 生成的 Initial commit）。推送走 Muse GitHub 连接器快照（不含本地 Git 历史）；小说语料与 kb.db 按 .gitignore 未入库。本地目录仍为 local-kb。
 - 尚未做：30 题正式评测、Windows 凭据管理器（keyring）接线与打包、官方 MCP SDK 替换手写传输层、全文直读双模式路由、对话持久化接线、Windows 真机验证。pnpm 未在 VM 安装（desktop 用 npm 装了 electron）。
 
 ## 下一步
