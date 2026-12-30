@@ -102,7 +102,7 @@ export class KnowledgeBase {
 
   constructor(path: string) {
     this.db = new DatabaseSync(path);
-    this.db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;");
+    this.db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
     this.db.exec(SCHEMA);
     const cols = this.db.prepare("PRAGMA table_info(files)").all() as { name: string }[];
     if (!cols.some((c) => c.name === "suggested_questions")) {
@@ -153,7 +153,9 @@ export class KnowledgeBase {
         const old = this.db.prepare("SELECT id FROM chunks WHERE file_id = ?").all(fileId) as { id: number }[];
         for (const { id } of old) this.db.prepare("DELETE FROM chunks_fts WHERE rowid = ?").run(id);
         this.db.prepare("DELETE FROM chunks WHERE file_id = ?").run(fileId);
-        this.db.prepare("UPDATE files SET sha256 = ?, encoding = ?, char_count = ?, indexed_at = datetime('now') WHERE id = ?").run(sha256, encoding, charCount, fileId);
+        this.db.prepare(
+          "UPDATE files SET sha256 = ?, encoding = ?, char_count = ?, summary = NULL, suggested_questions = NULL, indexed_at = datetime('now') WHERE id = ?",
+        ).run(sha256, encoding, charCount, fileId);
       } else {
         const info = this.db.prepare(
           "INSERT INTO files(notebook_id, rel_path, sha256, encoding, char_count, is_ai_note) VALUES (?, ?, ?, ?, ?, ?)",
@@ -264,11 +266,13 @@ export class KnowledgeBase {
        WHERE e.profile_id = ? AND c.file_id IN (${placeholders})`,
     ).all(profileId, ...fileIds) as Record<string, unknown>[];
     if (!rows.length) return [];
-    const dim = Number(rows[0].dim);
-    const matrix = new Float32Array(rows.length * dim);
-    rows.forEach((r, i) => matrix.set(blobToVec(r.vector as Buffer), i * dim));
-    return topKCosine(matrix, rows.length, dim, queryVector, Math.min(k, rows.length))
-      .map(({ index, score }) => this.locator(Number(rows[index].chunk_id), score))
+    const dim = queryVector.length;
+    const validRows = rows.filter((r) => Number(r.dim) === dim);
+    if (!validRows.length) return [];
+    const matrix = new Float32Array(validRows.length * dim);
+    validRows.forEach((r, i) => matrix.set(blobToVec(r.vector as Buffer), i * dim));
+    return topKCosine(matrix, validRows.length, dim, queryVector, Math.min(k, validRows.length))
+      .map(({ index, score }) => this.locator(Number(validRows[index].chunk_id), score))
       .filter((x): x is SourceLocator => x !== null);
   }
 

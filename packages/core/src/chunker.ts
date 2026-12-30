@@ -28,7 +28,7 @@ function splitBlocks(lines: string[]): Block[] {
 
   const flush = (endLine: number) => {
     if (para.length) {
-      blocks.push({ heading: headingStack.join(" > "), startLine: paraStart, endLine, text: para.join("\n") });
+      blocks.push({ heading: headingStack.filter(Boolean).join(" > "), startLine: paraStart, endLine, text: para.join("\n") });
       para = [];
     }
   };

@@ -3,7 +3,7 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -12,7 +12,7 @@ import assert from "node:assert";
 const kbMjs = join(dirname(fileURLToPath(import.meta.url)), "../../src/kb.mjs");
 const dir = mkdtempSync(join(tmpdir(), "plainbase-mcp-test-"));
 const corpus = join(dir, "corpus");
-execFileSync("mkdir", ["-p", corpus]);
+mkdirSync(corpus, { recursive: true });
 writeFileSync(join(corpus, "笔记.md"), "# 检索笔记\n\n混合检索由向量召回与关键词召回两路组成，用 RRF 融合排序。\n\n## 引用\n\n引用编号由客户端统一分配，服务端只返回稳定定位。\n");
 writeFileSync(join(corpus, "生活.txt"), "周末去爬山，带了三明治和热水。\n");
 const env = { ...process.env, KB_DB: join(dir, "kb.db") };

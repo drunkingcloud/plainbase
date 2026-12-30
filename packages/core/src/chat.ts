@@ -32,19 +32,42 @@ export class CitationRegistry {
   }
 }
 
-// 容忍 [1]、[N1]、[N]1、【1】等漂移写法，统一抽出编号。
-export function parseCitationNumbers(text: string): number[] {
+// 容忍 [1]、[1, 2]、[1,2]、[N1]、[N]1、【1】等漂移写法，忽略裸 [N]，可选过滤越界编号。
+export function parseCitationNumbers(text: string, maxValidNo?: number): number[] {
   const numbers = new Set<number>();
-  for (const match of text.matchAll(/\[(?:N)?(\d+)\]|\[N\](\d+)|【(\d+)】/g)) {
-    const n = Number(match[1] ?? match[2] ?? match[3]);
-    if (n > 0) numbers.add(n);
+  const regex = /\[(?:N)?(\d+(?:\s*[,，]\s*\d+)*)\]|\[N\](\d+)|【(\d+(?:\s*[,，]\s*\d+)*)】/g;
+  for (const match of text.matchAll(regex)) {
+    const raw = match[1] ?? match[2] ?? match[3];
+    if (!raw) continue;
+    for (const part of raw.split(/[,，]/)) {
+      const n = Number(part.trim());
+      if (n > 0 && (maxValidNo === undefined || n <= maxValidNo)) numbers.add(n);
+    }
   }
   return [...numbers].sort((a, b) => a - b);
 }
 
-const SYSTEM_PROMPT =
-  "你是一个严谨的本地资料库研究助手。所有事实必须来自给定来源，每个关键论断后用 [N] 标注来源编号，编号必须与来源一致。" +
-  "来源未提及则直接说明当前选中的资料中未找到相关内容，禁止用通用知识补充。用与问题相同的语言回答。转述为主，不要大段复制原文。";
+const SYSTEM_PROMPT = [
+  "You are a rigorous local knowledge base research assistant. / 你是一个严谨的本地资料库研究助手。",
+  "1. LANGUAGE: Always reply in the exact same language as the user's question (English question -> English answer; Chinese question -> Chinese answer).",
+  "2. GROUNDING: Every factual claim must come strictly from the provided sources in the current turn. Cite sources inline as [1], [2] matching the given numbers. Never invent facts from external knowledge.",
+  "3. REFUSAL: If the provided sources do not contain the answer, clearly state so in the user's language (e.g., 'Not found in the currently selected sources.' / '当前选中的资料中未找到相关内容。').",
+  "4. GREETINGS: If the user only sends a brief greeting (e.g., 'hi', '你好'), reply briefly and invite them to ask about the selected documents without fabricating facts.",
+  "5. STYLE: Paraphrase concisely instead of copying large verbatim blocks.",
+].join("\n");
+
+function sanitizeHistory(
+  history: { role: "user" | "assistant"; content: string }[],
+): { role: "user" | "assistant"; content: string }[] {
+  return history.map((msg) => {
+    if (msg.role !== "assistant") return msg;
+    const cleaned = msg.content.replace(
+      /\[(?:N)?\d+(?:\s*[,，]\s*\d+)*\]|\[N\]\d+|【\d+(?:\s*[,，]\s*\d+)*】/g,
+      "",
+    );
+    return { role: msg.role, content: cleaned };
+  });
+}
 
 export function buildGroundedMessages(
   citations: Citation[],
@@ -60,7 +83,7 @@ export function buildGroundedMessages(
       role: "system",
       content: SYSTEM_PROMPT,
     },
-    ...history,
+    ...sanitizeHistory(history),
     // 检索片段紧贴当轮用户消息，不进系统提示词，保住 prompt cache 前缀稳定
     { role: "user", content: `来源片段：\n\n${sources}\n\n问题：${question}` },
   ];
@@ -125,15 +148,39 @@ export function buildFullReadMessages(
     const segments: string[] = [];
     let cursor = 1; // 下一段起始行（1-based）
     file.chunks.forEach((chunk, i) => {
-      const isLast = i === file.chunks.length - 1;
-      const segEnd = isLast ? lines.length : Math.max(chunk.endLine, cursor - 1);
+      const prev = i > 0 ? file.chunks[i - 1] : undefined;
+      const next = i < file.chunks.length - 1 ? file.chunks[i + 1] : undefined;
+      const isSharedSingleLine =
+        chunk.startLine === chunk.endLine &&
+        (prev?.endLine === chunk.startLine || next?.startLine === chunk.endLine);
       const body: string[] = [];
-      for (let ln = cursor; ln <= segEnd; ln++) body.push(`L${ln} ${lines[ln - 1] ?? ""}`);
+      // 补齐当前片之前的间隙行（标题/空行等）
+      for (let ln = cursor; ln < chunk.startLine; ln++) {
+        body.push(`L${ln} ${lines[ln - 1] ?? ""}`);
+      }
+      if (isSharedSingleLine) {
+        body.push(`L${chunk.startLine} (片段) ${chunk.text}`);
+      } else {
+        const segStart = Math.max(cursor, chunk.startLine);
+        for (let ln = segStart; ln <= chunk.endLine; ln++) {
+          body.push(`L${ln} ${lines[ln - 1] ?? ""}`);
+        }
+        if (body.length === 0 && chunk.text) {
+          body.push(`L${chunk.startLine} (片段) ${chunk.text}`);
+        }
+      }
+      cursor = Math.max(cursor, chunk.endLine + 1);
+      const isLast = i === file.chunks.length - 1;
+      if (isLast && cursor <= lines.length) {
+        for (let ln = cursor; ln <= lines.length; ln++) {
+          body.push(`L${ln} ${lines[ln - 1] ?? ""}`);
+        }
+        cursor = lines.length + 1;
+      }
       const no = displayNoByChunk.get(chunk.chunkId);
       segments.push(
         `[${no}] 文件: ${file.relPath}${chunk.heading ? " > " + chunk.heading : ""} | 行号: L${chunk.startLine}-L${chunk.endLine}\n${body.join("\n")}`,
       );
-      cursor = segEnd + 1;
     });
     if (!file.chunks.length) {
       segments.push(lines.map((line, i) => `L${i + 1} ${line}`).join("\n"));
@@ -142,7 +189,7 @@ export function buildFullReadMessages(
   }).join("\n\n");
   return [
     { role: "system", content: SYSTEM_PROMPT },
-    ...history,
+    ...sanitizeHistory(history),
     // 全文紧贴当轮用户消息，与检索模式一致，保住 prompt cache 前缀稳定
     { role: "user", content: `选中来源全文（每行带行号标记，引用时用段首的 [N] 编号）：\n\n${rendered}\n\n问题：${question}` },
   ];
@@ -156,12 +203,18 @@ export interface ChatProfileLike {
 
 export type SecretResolver = (secretRef: string) => Promise<string | undefined>;
 
-// OpenAI 兼容流式对话；onToken 逐段回调，返回完整文本。
+export interface StreamChatOptions {
+  signal?: AbortSignal;
+  onReasoning?: (token: string) => void;
+}
+
+// OpenAI 兼容流式对话；onToken 逐段回调，可选支持中断与 reasoning_content，返回去前导空白的完整文本。
 export async function streamChat(
   profile: ChatProfileLike,
   resolveSecret: SecretResolver,
   messages: { role: string; content: string }[],
   onToken: (token: string) => void,
+  options?: StreamChatOptions,
 ): Promise<string> {
   const apiKey = profile.secretRef ? await resolveSecret(profile.secretRef) : undefined;
   const headers: Record<string, string> = { "content-type": "application/json" };
@@ -169,6 +222,7 @@ export async function streamChat(
   const resp = await fetch(`${profile.baseUrl}/chat/completions`, {
     method: "POST",
     headers,
+    signal: options?.signal,
     body: JSON.stringify({ model: profile.model, messages, temperature: 0.2, stream: true }),
   });
   if (!resp.ok || !resp.body) {
@@ -190,7 +244,10 @@ export async function streamChat(
       if (data === "[DONE]") continue;
       try {
         const parsed = JSON.parse(data);
-        const token = parsed.choices?.[0]?.delta?.content ?? "";
+        const delta = parsed.choices?.[0]?.delta;
+        const reasoning = delta?.reasoning_content ?? "";
+        if (reasoning) options?.onReasoning?.(reasoning);
+        const token = delta?.content ?? "";
         if (token) {
           full += token;
           onToken(token);
@@ -198,7 +255,7 @@ export async function streamChat(
       } catch { /* 半行 JSON 等下一块 */ }
     }
   }
-  return full;
+  return full.trimStart();
 }
 
 // 非流式对话（摘要/建议问题等后台任务用）。

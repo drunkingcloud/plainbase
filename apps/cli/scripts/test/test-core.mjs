@@ -7,7 +7,7 @@ import { join } from "node:path";
 import {
   KnowledgeBase, scanNotebook, KnowledgeTools, chunkText, tokenize,
   CitationRegistry, estimateTokens, estimateFullReadTokens, decideChatMode,
-  buildFullReadMessages,
+  buildFullReadMessages, parseCitationNumbers, hybridSearch,
 } from "../../../../packages/core/src/index.ts";
 
 const DIM = 256;
@@ -166,5 +166,60 @@ assert.equal(kb3.getConversation(conv2Id).messages.length, 0, "新对话为空")
 assert.equal(kb3.listConversations("nb1").length, 2);
 kb3.close();
 
+// ---- 回归测试（FIX-PLAN Phase 4） ----
+// 1. 跳级标题不拼出前导 ">"
+const skipHeadingChunks = chunkText("## 子标题\n内容");
+assert.equal(skipHeadingChunks[0].heading, "子标题", "跳级标题不应有前导 >");
+
+// 2. 超长单行（2500 字符无换行）硬切后 buildFullReadMessages 每段正文均非空
+const longLine = "长".repeat(2500);
+const longChunks = chunkText(longLine);
+assert.ok(longChunks.length >= 2, "超长单行应被硬切为多片");
+const longLocators = longChunks.map((c, idx) => ({
+  chunkId: 9000 + idx,
+  notebookId: "nb1",
+  file: "长行.txt",
+  fileSha256: "0".repeat(64),
+  heading: c.heading,
+  startLine: c.startLine,
+  endLine: c.endLine,
+  text: c.text,
+}));
+const longReg = new CitationRegistry();
+const longCites = longReg.register(longLocators);
+const longMsgs = buildFullReadMessages(longCites, [{ relPath: "长行.txt", text: longLine, chunks: longLocators }], "内容是什么？");
+const longPrompt = longMsgs[longMsgs.length - 1].content;
+for (let i = 1; i <= longLocators.length; i++) {
+  const segMatch = longPrompt.match(new RegExp(`\\[${i}\\] 文件: 长行\\.txt[^\\n]*\\n([^\\n]+)`));
+  assert.ok(segMatch && segMatch[1].trim().length > 0, `超长单行第 [${i}] 段正文不应为空`);
+}
+
+// 3. parseCitationNumbers 支持逗号分隔、忽略裸 [N]、过滤越界编号
+assert.deepEqual(
+  parseCitationNumbers("见 [1, 2] 和 [N]3 及 [N] 和 [99]", 5),
+  [1, 2, 3],
+  "parseCitationNumbers 应返回 [1, 2, 3]",
+);
+
+// 4. hybridSearch 返回的多条同文件切片严格按 startLine 升序排列
+const orderedHits = await hybridSearch(
+  { kb, embeddingProfileId: "fake", embed: fakeEmbed, rerank: null },
+  { notebookId: "nb1" },
+  "混合检索 SQLite",
+  { topK: 8, neighborRadius: 1 },
+);
+const archOrdered = orderedHits.filter((h) => h.file === "架构.md");
+for (let i = 1; i < archOrdered.length; i++) {
+  assert.ok(archOrdered[i].startLine >= archOrdered[i - 1].startLine, "同文件切片应按 startLine 升序");
+}
+
+// 5. allowedFileIds: [] 返回空数组；更新已存在文件后 summary 重置为 null
+assert.deepEqual(kb.listFiles({ notebookId: "nb1", allowedFileIds: [] }), [], "空 allowedFileIds 必须返回 []");
+const archFile = kb.listFiles({ notebookId: "nb1" }).find((f) => f.relPath === "架构.md");
+kb.setInsight(archFile.id, "旧摘要", ["旧问题"]);
+assert.equal(kb.listFiles({ notebookId: "nb1" }).find((f) => f.id === archFile.id).summary, "旧摘要");
+kb.indexFile("nb1", "架构.md", "new-sha-for-reset-test", "utf-8", chunkText("# 新架构\n\n更新内容。\n"));
+assert.equal(kb.listFiles({ notebookId: "nb1" }).find((f) => f.id === archFile.id).summary, null, "更新文件后旧摘要必须清空");
+
 kb.close();
-console.log("全部测试通过: FTS5 / 同意门禁 / .kbignore / GBK / 增量 / chunker 行号 / 4 工具 / scope 隔离 / 双模式路由 / 全文拼装 / 对话持久化");
+console.log("全部测试通过: FTS5 / 同意门禁 / .kbignore / GBK / 增量 / chunker 行号 / 4 工具 / scope 隔离 / 双模式路由 / 全文拼装 / 对话持久化 / 回归用例");

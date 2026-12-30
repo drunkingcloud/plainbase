@@ -6,6 +6,14 @@
 
 ### Fixed
 - 导入/索引无进度、失败无报告（Li Windows 真机首测反馈）：core `scanNotebook` 新增 `onProgress` 回调（阶段/文件数/当前文件/已嵌入片数），桌面端经 IPC 实时显示进度与已用秒数；模型请求加 60 秒超时，HTTP 4xx 不再重试；扫描错误完整堆栈落盘 `userData/plainbase.log`，界面显示错误摘要与日志路径；启动自动扫描的错误也回显界面（此前只进 console）。
+- 核心引擎修复：`chunker.ts` 跳级标题过滤空洞；`db.ts` 增加 `PRAGMA busy_timeout = 5000`、更新文件清空旧 `summary`/`suggested_questions`、`vectorSearch` 过滤维度不匹配行；`retrieval.ts` 增加多文件单文件占槽上限、邻片去重合并并统一按 `(file, startLine, chunkId)` 升序重排；`chat.ts` 修复超长单行硬切在全文直读下产生空壳段、`parseCitationNumbers` 支持 `[1, 2]` 并过滤越界编号、忽略裸 `[N]`、升级双语提示词与历史引用清理、`streamChat` 透出 `reasoning_content` 与 `AbortSignal` 并去除前导空行。
+- 桌面端修复：`main.mjs` 将 `notebookId` 改为规范化路径 SHA-256 前 12 位防撞库、`isLocalUrl` 改用 `new URL().hostname`、为 `chat:ask` 与 `insights:generate` 补全云端同意门禁、废除空勾选退化为全选、启用 `neighborRadius: 1`、新增 `chat:abort`/`chat:list`/`chat:get` 与 `requestId` 流式竞态隔离、隐藏默认英文菜单栏并开启 `sandbox: true` 及外链拦截。
+- 渲染层改造：右侧原文抽屉默认收起（点击引用展开、`Esc` 收起）、新增思考过程折叠块与阶段提示、红色「停止」按钮、中文输入法回车防误发、消息操作栏（复制 / 存为笔记 / 参考来源）、历史对话下拉切换、来源「全选非AI笔记 / 清空」与 0 来源禁用提问、路径单行省略与设置按钮置底、渲染前 HTML 转义防 XSS。
+- 测试与文档：修复 `test-mcp-sdk.mjs` 在 Windows 下调用 `mkdir` 报错（改用 `mkdirSync`）；`test-core.mjs` 补充 5 项回归测试；对齐 `PROJECT.md`、`SPEC.md`、`docs/HANDOFF.md` 与 `CHANGELOG.md`。
+
+### Added
+- 桌面端自动更新（GitHub Releases）：接入 `electron-updater` 与 `publish` 配置（`drunkingcloud/plainbase`）；NSIS 安装版支持检查 → 下载进度 → 一键重启更新，Portable 便携版回退到 GitHub Releases API 比对版本号并打开下载页，开发模式禁用；新增启动自动检查开关（默认开启、离线静默失败）与离线单元测试 `apps/desktop/scripts/test-updater.mjs`。
+- 新增 `.github/workflows/release.yml`：推送 `v*` Tag 时在 `windows-latest` 自动运行 `npm run dist:win` 并发布 NSIS/Portable 安装包、`latest.yml` 与 `.blockmap` 到 GitHub Releases（尚未触发真实 Tag 验证）。
 
 ### Changed
 - MCP 传输层换官方 SDK（`@modelcontextprotocol/sdk` 1.32.3 + zod）：删除手写 stdio JSON-RPC 分发，`kb --mcp` 改用 McpServer + StdioServerTransport 注册四工具；工具逻辑与 scope 锁死语义不变。新增 SDK Client 真实拉起子进程的冒烟测试（initialize/tools/list/tools/call/错误参数）。

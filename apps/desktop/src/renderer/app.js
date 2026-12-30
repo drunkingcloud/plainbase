@@ -1,24 +1,47 @@
 // 渲染层：三栏（来源勾选 / 对话 / 原文抽屉）。引用点击跳原文并高亮命中片。
 const $ = (id) => document.getElementById(id);
 let conversationId = null;
+let currentRequestId = null;
 let streamingEl = null;
+let streamingBodyEl = null;
+let streamingStageEl = null;
+let streamingReasoningBox = null;
+let streamingReasoningPre = null;
 let streamingCitations = new Map();
 
 function escapeHtml(text) {
-  return text.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  return String(text ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 }
 
-// 容忍 [1] / [N1] / [N]1 / 【1】漂移写法，渲染为可点击引用角标。
-// 每条回答自带引用表，历史消息的引用不被新回答覆盖。
+function trimLeading(text) {
+  return String(text ?? "").replace(/^\s+/, "");
+}
+
+function closeDrawer() {
+  document.body.classList.remove("drawer-open");
+  $("drawer-body").innerHTML = "";
+  $("drawer-meta").textContent = "点击回答中的引用编号查看原文片段。";
+}
+
+// 容忍 [1] / [1, 2] / [N1] / [N]1 / 【1】漂移写法，先转义再渲染可点击引用角标。
 function renderAnswer(el, text, citationsByNo) {
-  el.innerHTML = escapeHtml(text).replace(
-    /\[(?:N)?(\d+)\]|\[N\](\d+)|【(\d+)】/g,
+  const safe = escapeHtml(trimLeading(text));
+  el.innerHTML = safe.replace(
+    /\[(?:N)?(\d+(?:\s*[,，]\s*\d+)*)\]|\[N\](\d+)|【(\d+(?:\s*[,，]\s*\d+)*)】/g,
     (match, a, b, c) => {
-      const no = Number(a ?? b ?? c);
-      return citationsByNo.has(no) ? `<span class="cite" data-no="${no}">${no}</span>` : match;
+      const raw = a ?? b ?? c;
+      if (!raw) return match;
+      const parts = raw.split(/[,，]/).map((s) => Number(s.trim())).filter((n) => n > 0);
+      const valid = parts.filter((n) => citationsByNo.has(n));
+      if (!valid.length) return match;
+      return parts.map((n) => (
+        citationsByNo.has(n)
+          ? `<button type="button" class="cite-badge" data-no="${n}">${n}</button>`
+          : `[${n}]`
+      )).join("");
     },
   );
-  el.querySelectorAll(".cite").forEach((chip) => {
+  el.querySelectorAll(".cite-badge").forEach((chip) => {
     chip.addEventListener("click", () => showCitation(Number(chip.dataset.no), citationsByNo));
   });
 }
@@ -27,6 +50,7 @@ async function showCitation(no, citationsByNo) {
   const citation = citationsByNo.get(no);
   if (!citation) return;
   const { locator } = citation;
+  document.body.classList.add("drawer-open");
   $("drawer-meta").textContent = `[${no}] ${locator.file}${locator.heading ? " > " + locator.heading : ""} · L${locator.startLine}-L${locator.endLine}`;
   const chunks = locator.chunkId > 0 ? await window.kb.readSource(locator.chunkId, 1) : [];
   if (!chunks.length) {
@@ -43,24 +67,100 @@ async function showCitation(no, citationsByNo) {
     </div>`).join("");
 }
 
+function getCheckedFileIds() {
+  return [...document.querySelectorAll("#source-list input:checked")].map((i) => Number(i.value));
+}
 
-function modeLabel(mode, estimatedTokens, threshold) {
-  if (mode === "full-read") return `全文直读（估算 ${estimatedTokens} / 上限 ${threshold} tokens）`;
-  return estimatedTokens === null || estimatedTokens === undefined
-    ? "混合检索"
-    : `混合检索（全文估算 ${estimatedTokens} > 上限 ${threshold} tokens）`;
+function modeLabel(mode, estimatedTokens, threshold, checkedCount) {
+  if (mode === "none") return "未勾选来源";
+  if (mode === "full-read") return `全文直读（约 ${estimatedTokens} / ${threshold} tokens）`;
+  const countPart = typeof checkedCount === "number" ? `已选 ${checkedCount} 篇 · ` : "";
+  return `混合检索（${countPart}上限 ${threshold} tokens）`;
+}
+
+function syncAskButtonState() {
+  const askBtn = $("ask-button");
+  const questionEl = $("question");
+  if (currentRequestId) {
+    askBtn.textContent = "停止";
+    askBtn.classList.add("stop-btn");
+    askBtn.type = "button";
+    askBtn.disabled = false;
+    return;
+  }
+  askBtn.textContent = "提问";
+  askBtn.classList.remove("stop-btn");
+  askBtn.type = "submit";
+  const count = getCheckedFileIds().length;
+  askBtn.disabled = count === 0;
+  questionEl.placeholder = count === 0
+    ? "请先在左侧勾选至少一个来源文件"
+    : "向选中的资料提问…（Enter 发送，Shift+Enter 换行）";
 }
 
 async function refreshModeBadge() {
-  const allowedFileIds = [...document.querySelectorAll("#source-list input:checked")].map((i) => Number(i.value));
+  const allowedFileIds = getCheckedFileIds();
+  syncAskButtonState();
+  if (allowedFileIds.length === 0) {
+    $("mode-badge").textContent = "未勾选来源";
+    return;
+  }
   try {
     const plan = await window.kb.chatMode(allowedFileIds);
-    $("mode-badge").textContent = "模式：" + modeLabel(plan.mode, plan.estimatedTokens, plan.threshold)
+    $("mode-badge").textContent = "模式：" + modeLabel(plan.mode, plan.estimatedTokens, plan.threshold, allowedFileIds.length)
       + (plan.reason ? `（${plan.reason}）` : "");
   } catch { $("mode-badge").textContent = "模式：—"; }
 }
 
-function appendMessage(role, content, citations, mode) {
+function appendMessageActions(el, question, answer, citations, citationsByNo) {
+  const bar = document.createElement("div");
+  bar.className = "msg-actions";
+
+  const copyBtn = document.createElement("button");
+  copyBtn.type = "button";
+  copyBtn.textContent = "复制";
+  copyBtn.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(trimLeading(answer));
+      copyBtn.textContent = "已复制";
+      setTimeout(() => { copyBtn.textContent = "复制"; }, 1200);
+    } catch {
+      copyBtn.textContent = "复制失败";
+    }
+  });
+  bar.appendChild(copyBtn);
+
+  const saveBtn = document.createElement("button");
+  saveBtn.type = "button";
+  saveBtn.textContent = "存为笔记";
+  saveBtn.addEventListener("click", async () => {
+    saveBtn.disabled = true;
+    try {
+      const note = await window.kb.saveNote(question ?? "", answer, citations ?? []);
+      saveBtn.textContent = `已存入 ${note.relPath}，默认不勾选`;
+      await refreshSources();
+    } catch (err) {
+      saveBtn.textContent = String(err.message ?? err);
+      saveBtn.disabled = false;
+    }
+  });
+  bar.appendChild(saveBtn);
+
+  const refCount = citations?.length ?? 0;
+  const refBtn = document.createElement("button");
+  refBtn.type = "button";
+  refBtn.textContent = `参考来源 (${refCount})`;
+  refBtn.disabled = refCount === 0;
+  refBtn.addEventListener("click", () => {
+    const first = citations?.[0];
+    if (first) showCitation(first.displayNo, citationsByNo);
+  });
+  bar.appendChild(refBtn);
+
+  el.appendChild(bar);
+}
+
+function appendMessage(role, content, citations, mode, questionText) {
   const el = document.createElement("div");
   el.className = `msg ${role}`;
   if (role === "assistant") {
@@ -70,9 +170,12 @@ function appendMessage(role, content, citations, mode) {
       tag.textContent = mode === "full-read" ? "全文直读" : "混合检索";
       el.appendChild(tag);
     }
+    const citationsByNo = new Map((citations ?? []).map((c) => [c.displayNo, c]));
     const body = document.createElement("div");
-    renderAnswer(body, content, new Map((citations ?? []).map((c) => [c.displayNo, c])));
+    body.className = "answer-body";
+    renderAnswer(body, content, citationsByNo);
     el.appendChild(body);
+    appendMessageActions(el, questionText, content, citations ?? [], citationsByNo);
   } else {
     el.textContent = content;
   }
@@ -80,18 +183,40 @@ function appendMessage(role, content, citations, mode) {
   return el;
 }
 
-async function restoreConversation() {
-  const conv = await window.kb.latestConversation();
+async function refreshHistorySelect() {
+  const select = $("history-select");
+  if (!select) return;
+  try {
+    const list = await window.kb.listConversations();
+    select.innerHTML = '<option value="">历史对话</option>' + list.map((c) => {
+      const title = c.title || `对话 #${c.id}`;
+      const selected = c.id === conversationId ? " selected" : "";
+      return `<option value="${c.id}"${selected}>${escapeHtml(title)} (${c.messageCount})</option>`;
+    }).join("");
+  } catch { /* ignore */ }
+}
+
+function renderConversation(conv) {
   $("messages").innerHTML = "";
   conversationId = conv?.id ?? null;
-  for (const msg of conv?.messages ?? []) appendMessage(msg.role, msg.content, msg.citations, msg.mode);
+  let lastQuestion = "";
+  for (const msg of conv?.messages ?? []) {
+    if (msg.role === "user") lastQuestion = msg.content;
+    appendMessage(msg.role, msg.content, msg.citations, msg.mode, lastQuestion);
+  }
   $("messages").scrollTop = $("messages").scrollHeight;
+}
+
+async function restoreConversation() {
+  const conv = await window.kb.latestConversation();
+  renderConversation(conv);
+  await refreshHistorySelect();
 }
 
 async function refreshSources() {
   const files = await window.kb.listSources();
   $("source-list").innerHTML = files.map((f) => `
-    <li><label><input type="checkbox" value="${f.id}" ${f.isAiNote ? "" : "checked"}>
+    <li><label><input type="checkbox" value="${f.id}" data-ai="${f.isAiNote ? "1" : "0"}" ${f.isAiNote ? "" : "checked"}>
     ${escapeHtml(f.relPath)}</label>
     <div class="meta">${f.charCount} 字符 · ${escapeHtml(f.encoding)}${f.isAiNote ? " · AI 笔记（默认不选）" : ""}</div>
     ${f.summary ? `<div class="summary">${escapeHtml(f.summary)}</div>` : ""}
@@ -112,7 +237,9 @@ async function refreshSources() {
 
 async function refreshConfig() {
   const config = await window.kb.getConfig();
-  $("notebook-path").textContent = config.notebookPath || "尚未选择目录";
+  const displayPath = config.notebookPath || "尚未选择目录";
+  $("notebook-path").textContent = displayPath;
+  $("notebook-path").title = displayPath;
   if (!config.fts5) $("scan-status").textContent = "警告：当前 Electron 的 SQLite 未编译 FTS5。";
   return config;
 }
@@ -175,9 +302,79 @@ $("gen-insights").addEventListener("click", async () => {
   $("gen-insights").disabled = false;
 });
 
-$("close-drawer").addEventListener("click", () => {
-  $("drawer-body").innerHTML = "";
-  $("drawer-meta").textContent = "点击回答中的引用编号查看原文片段。";
+$("close-drawer").addEventListener("click", closeDrawer);
+
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && document.body.classList.contains("drawer-open") && !$("settings-dialog").open) {
+    closeDrawer();
+  }
+});
+
+$("select-non-ai").addEventListener("click", () => {
+  document.querySelectorAll("#source-list input[type=checkbox]").forEach((box) => {
+    box.checked = box.dataset.ai !== "1";
+  });
+  refreshModeBadge();
+});
+
+$("clear-sources").addEventListener("click", () => {
+  document.querySelectorAll("#source-list input[type=checkbox]").forEach((box) => {
+    box.checked = false;
+  });
+  refreshModeBadge();
+});
+
+$("history-select").addEventListener("change", async () => {
+  const id = Number($("history-select").value);
+  if (!id) return;
+  if (currentRequestId) {
+    window.kb.chatAbort(currentRequestId).catch(() => {});
+    currentRequestId = null;
+    syncAskButtonState();
+  }
+  const conv = await window.kb.getConversation(id);
+  if (conv) renderConversation(conv);
+});
+
+let lastUpdateState = null;
+
+function renderUpdateState(state) {
+  if (!state) return;
+  lastUpdateState = state;
+  const btn = $("update-action");
+  const status = $("update-status");
+  if (!btn || !status) return;
+  const isPortable = state.mode === "portable";
+  if (state.phase === "unsupported") {
+    btn.textContent = "检查更新";
+    btn.disabled = true;
+  } else if (state.phase === "checking" || state.phase === "downloading") {
+    btn.textContent = state.phase === "checking" ? "检查中…" : `下载中 ${state.percent}%`;
+    btn.disabled = true;
+  } else if (state.phase === "available") {
+    btn.textContent = isPortable ? "打开下载页" : "下载更新";
+    btn.disabled = false;
+  } else if (state.phase === "downloaded") {
+    btn.textContent = "重启并更新";
+    btn.disabled = false;
+  } else {
+    btn.textContent = "检查更新";
+    btn.disabled = false;
+  }
+  status.textContent = state.message || `当前版本 v${state.currentVersion}`;
+}
+
+window.kb.onUpdateStatus(renderUpdateState);
+
+$("update-action").addEventListener("click", async () => {
+  const phase = lastUpdateState?.phase;
+  if (phase === "downloaded") {
+    await window.kb.installUpdate();
+  } else if (phase === "available") {
+    await window.kb.downloadUpdate();
+  } else {
+    renderUpdateState(await window.kb.checkUpdate());
+  }
 });
 
 const dialog = $("settings-dialog");
@@ -191,7 +388,9 @@ $("open-settings").addEventListener("click", async () => {
   form.fullReadMaxTokens.value = config.fullReadMaxTokens;
   form.apiKey.value = "";
   form.cloudConsent.checked = config.cloudConsent;
+  form.autoCheckUpdates.checked = config.autoCheckUpdates !== false;
   $("settings-note").textContent = config.hasKey ? `已保存 API Key。${config.secretNote ?? ""}` : `尚未保存 API Key。${config.secretNote ?? ""}`;
+  renderUpdateState(await window.kb.getUpdateState());
   dialog.showModal();
 });
 
@@ -206,6 +405,7 @@ $("save-settings").addEventListener("click", async (event) => {
     fullReadMaxTokens: Math.max(0, Number(form.fullReadMaxTokens.value) || 0),
     apiKey: form.apiKey.value.trim(),
     cloudConsent: form.cloudConsent.checked,
+    autoCheckUpdates: form.autoCheckUpdates.checked,
   });
   dialog.close();
   beginScan();
@@ -215,20 +415,41 @@ $("save-settings").addEventListener("click", async (event) => {
   } catch (err) { $("scan-status").textContent = String(err.message ?? err); }
 });
 
-window.kb.onToken((token) => {
-  if (streamingEl) {
-    streamingEl.dataset.raw += token;
-    renderAnswer(streamingEl, streamingEl.dataset.raw, streamingCitations);
-    $("messages").scrollTop = $("messages").scrollHeight;
+window.kb.onChatReasoning((payload) => {
+  if (!payload || payload.requestId !== currentRequestId || !streamingReasoningBox || !streamingReasoningPre) return;
+  if (streamingStageEl && !streamingBodyEl?.dataset.raw) streamingStageEl.textContent = "思考中…";
+  streamingReasoningBox.hidden = false;
+  streamingReasoningPre.textContent += payload.token ?? "";
+  $("messages").scrollTop = $("messages").scrollHeight;
+});
+
+window.kb.onToken((payload) => {
+  if (!payload || payload.requestId !== currentRequestId || !streamingBodyEl) return;
+  if (streamingStageEl) streamingStageEl.textContent = "生成中…";
+  streamingBodyEl.dataset.raw += payload.token ?? "";
+  renderAnswer(streamingBodyEl, streamingBodyEl.dataset.raw, streamingCitations);
+  $("messages").scrollTop = $("messages").scrollHeight;
+});
+
+$("ask-button").addEventListener("click", () => {
+  if (currentRequestId) {
+    window.kb.chatAbort(currentRequestId).catch(() => {});
   }
 });
 
 $("ask-form").addEventListener("submit", async (event) => {
   event.preventDefault();
+  if (currentRequestId) return;
   const question = $("question").value.trim();
   if (!question) return;
-  $("question").value = "";
-  $("ask-button").disabled = true;
+  const allowedFileIds = getCheckedFileIds();
+  if (allowedFileIds.length === 0) {
+    syncAskButtonState();
+    return;
+  }
+  const requestId = crypto.randomUUID();
+  currentRequestId = requestId;
+  syncAskButtonState();
 
   const userEl = document.createElement("div");
   userEl.className = "msg user";
@@ -237,60 +458,89 @@ $("ask-form").addEventListener("submit", async (event) => {
 
   const answerEl = document.createElement("div");
   answerEl.className = "msg assistant";
-  answerEl.dataset.raw = "";
+  const stageEl = document.createElement("div");
+  stageEl.className = "stage-status";
+  stageEl.textContent = "检索中…";
+  const reasoningBox = document.createElement("details");
+  reasoningBox.className = "reasoning-box";
+  reasoningBox.hidden = true;
+  reasoningBox.innerHTML = "<summary>思考过程</summary><pre></pre>";
+  const reasoningPre = reasoningBox.querySelector("pre");
+  const bodyEl = document.createElement("div");
+  bodyEl.className = "answer-body";
+  bodyEl.dataset.raw = "";
+  answerEl.appendChild(stageEl);
+  answerEl.appendChild(reasoningBox);
+  answerEl.appendChild(bodyEl);
   $("messages").appendChild(answerEl);
-  streamingEl = answerEl;
 
-  const allowedFileIds = [...document.querySelectorAll("#source-list input:checked")].map((i) => Number(i.value));
+  streamingEl = answerEl;
+  streamingBodyEl = bodyEl;
+  streamingStageEl = stageEl;
+  streamingReasoningBox = reasoningBox;
+  streamingReasoningPre = reasoningPre;
+  streamingCitations = new Map();
+
   try {
-    const result = await window.kb.ask(question, allowedFileIds, conversationId);
+    const result = await window.kb.ask(question, allowedFileIds, conversationId, requestId);
+    if (requestId !== currentRequestId) return;
+    $("question").value = "";
     conversationId = result.conversationId;
     streamingCitations = new Map(result.citations.map((c) => [c.displayNo, c]));
+    stageEl.remove();
     const tag = document.createElement("div");
     tag.className = "mode-tag";
-    tag.textContent = modeLabel(result.mode, result.estimatedTokens, result.threshold);
-    const body = document.createElement("div");
-    renderAnswer(body, result.answer, streamingCitations);
-    answerEl.innerHTML = "";
-    answerEl.appendChild(tag);
-    answerEl.appendChild(body);
+    tag.textContent = modeLabel(result.mode, result.estimatedTokens, result.threshold, allowedFileIds.length);
+    answerEl.insertBefore(tag, reasoningBox);
+    renderAnswer(bodyEl, result.answer, streamingCitations);
+    const citedOnly = result.citations.filter((c) => (result.citedNumbers ?? []).includes(c.displayNo));
+    appendMessageActions(answerEl, question, result.answer, citedOnly, streamingCitations);
     $("mode-badge").textContent = "模式：" + tag.textContent;
-    const saveBtn = document.createElement("button");
-    saveBtn.textContent = "存为笔记";
-    saveBtn.addEventListener("click", async () => {
-      saveBtn.disabled = true;
-      try {
-        const note = await window.kb.saveNote(question, result.answer, result.citations);
-        saveBtn.textContent = `已存为 ${note.relPath}（默认不参与检索）`;
-        await refreshSources();
-      } catch (err) {
-        saveBtn.textContent = String(err.message ?? err);
-        saveBtn.disabled = false;
-      }
-    });
-    answerEl.appendChild(document.createElement("br"));
-    answerEl.appendChild(saveBtn);
+    await refreshHistorySelect();
   } catch (err) {
-    answerEl.className = "msg error";
-    answerEl.textContent = String(err.message ?? err);
+    if (requestId !== currentRequestId) return;
+    const msg = String(err?.message ?? err);
+    if (err?.name === "AbortError" || /abort/i.test(msg)) {
+      stageEl.remove();
+      const stopped = document.createElement("div");
+      stopped.className = "stopped";
+      stopped.textContent = "已停止生成";
+      answerEl.appendChild(stopped);
+    } else {
+      answerEl.className = "msg error";
+      answerEl.textContent = msg;
+    }
   } finally {
-    streamingEl = null;
-    $("ask-button").disabled = false;
+    if (requestId === currentRequestId) {
+      currentRequestId = null;
+      streamingEl = null;
+      streamingBodyEl = null;
+      streamingStageEl = null;
+      streamingReasoningBox = null;
+      streamingReasoningPre = null;
+      syncAskButtonState();
+    }
     $("messages").scrollTop = $("messages").scrollHeight;
   }
 });
 
 $("question").addEventListener("keydown", (event) => {
-  if (event.key === "Enter" && !event.shiftKey) {
+  if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
     event.preventDefault();
     $("ask-form").requestSubmit();
   }
 });
 
 $("new-chat").addEventListener("click", async () => {
+  if (currentRequestId) {
+    window.kb.chatAbort(currentRequestId).catch(() => {});
+    currentRequestId = null;
+    syncAskButtonState();
+  }
   const conv = await window.kb.newConversation();
   conversationId = conv.id;
   $("messages").innerHTML = "";
+  await refreshHistorySelect();
 });
 
 refreshConfig().then(refreshSources).then(restoreConversation);

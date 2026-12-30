@@ -8,6 +8,7 @@ export interface SearchOptions {
   topK?: number; // 最终返回数，默认 8
   candidateK?: number; // 每路召回数，默认 30
   neighborRadius?: number; // 命中片前后各带几片上下文，默认 0
+  maxPerFile?: number; // 多文件检索时单文件第一轮最大占槽数
 }
 
 export interface RetrieverDeps {
@@ -49,21 +50,49 @@ export async function hybridSearch(
     }));
   }
 
-  const results = candidates.slice(0, topK).map((c) => c.locator);
-  const radius = options.neighborRadius ?? 0;
-  if (radius <= 0) return results;
-
-  const seen = new Set(results.map((r) => r.chunkId));
-  const expanded: SourceLocator[] = [];
-  for (const hit of results) {
-    for (const neighbor of deps.kb.readChunk(scope, hit.chunkId, radius)) {
-      if (!seen.has(neighbor.chunkId)) {
-        seen.add(neighbor.chunkId);
-        expanded.push(neighbor);
-      } else if (neighbor.chunkId === hit.chunkId) {
-        expanded.push(hit);
+  const uniqueFileCount = new Set(candidates.map((c) => c.locator.file)).size;
+  let selected: SourceLocator[] = [];
+  if (uniqueFileCount > 1) {
+    const cap = options.maxPerFile ?? Math.max(3, Math.ceil(topK / 2));
+    const perFile = new Map<string, number>();
+    const overflow: SourceLocator[] = [];
+    for (const { locator } of candidates) {
+      if (selected.length >= topK) break;
+      const used = perFile.get(locator.file) ?? 0;
+      if (used < cap) {
+        perFile.set(locator.file, used + 1);
+        selected.push(locator);
+      } else {
+        overflow.push(locator);
       }
     }
+    for (const locator of overflow) {
+      if (selected.length >= topK) break;
+      selected.push(locator);
+    }
+  } else {
+    selected = candidates.slice(0, topK).map((c) => c.locator);
   }
-  return expanded;
+
+  const radius = options.neighborRadius ?? 0;
+  let finalList: SourceLocator[];
+  if (radius <= 0) {
+    finalList = selected;
+  } else {
+    const byChunkId = new Map<number, SourceLocator>();
+    for (const hit of selected) {
+      byChunkId.set(hit.chunkId, hit);
+    }
+    for (const hit of selected) {
+      for (const neighbor of deps.kb.readChunk(scope, hit.chunkId, radius)) {
+        if (!byChunkId.has(neighbor.chunkId)) {
+          byChunkId.set(neighbor.chunkId, neighbor);
+        }
+      }
+    }
+    finalList = [...byChunkId.values()];
+  }
+  return finalList.sort((a, b) =>
+    a.file.localeCompare(b.file) || a.startLine - b.startLine || a.chunkId - b.chunkId,
+  );
 }

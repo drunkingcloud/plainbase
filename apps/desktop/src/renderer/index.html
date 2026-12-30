@@ -7,23 +7,40 @@
 </head>
 <body>
 <aside id="sources-pane">
-  <header>
-    <h1>Plainbase</h1>
-    <button id="pick-notebook">选择笔记本目录</button>
-    <button id="rescan">重新扫描</button>
-    <button id="gen-insights">生成摘要与建议问题</button>
-    <button id="open-settings">模型设置</button>
-  </header>
-  <p id="notebook-path" class="muted">尚未选择目录</p>
-  <p id="scan-status" class="muted"></p>
-  <h2>来源（勾选参与回答）</h2>
-  <ul id="source-list"></ul>
+  <div class="sources-top">
+    <header>
+      <h1>Plainbase</h1>
+      <div class="action-grid">
+        <button id="pick-notebook">选择目录</button>
+        <button id="rescan">重新扫描</button>
+        <button id="gen-insights" class="span-2">生成摘要与建议问题</button>
+      </div>
+    </header>
+    <p id="notebook-path" class="muted path-line" title="尚未选择目录">尚未选择目录</p>
+    <p id="scan-status" class="muted"></p>
+    <div class="source-toolbar">
+      <h2>来源（勾选参与回答）</h2>
+      <div class="source-quick-actions">
+        <button type="button" id="select-non-ai" class="mini-btn">全选非AI笔记</button>
+        <button type="button" id="clear-sources" class="mini-btn">清空</button>
+      </div>
+    </div>
+    <ul id="source-list"></ul>
+  </div>
+  <footer class="sources-footer">
+    <button type="button" id="open-settings">模型设置</button>
+  </footer>
 </aside>
 
 <main id="chat-pane">
   <header id="chat-header">
     <span id="mode-badge" class="muted">模式：—</span>
-    <button id="new-chat">新建对话</button>
+    <div class="header-actions">
+      <select id="history-select" title="切换历史对话">
+        <option value="">历史对话</option>
+      </select>
+      <button type="button" id="new-chat">新建对话</button>
+    </div>
   </header>
   <div id="messages"></div>
   <form id="ask-form">
@@ -47,7 +64,12 @@
     <label>Chat 模型<input name="chatModel"></label>
     <label>全文直读上限（估算 token，0 = 禁用，超过走检索）<input name="fullReadMaxTokens" type="number" min="0" step="1000"></label>
     <label>API Key（留空保持不变）<input name="apiKey" type="password" autocomplete="off"></label>
-    <label class="check"><input name="cloudConsent" type="checkbox"> 允许把本地文本发送到云端做 embedding</label>
+    <label class="check"><input name="cloudConsent" type="checkbox"> 允许把本地文本发送到云端接口（embedding / rerank / chat / 摘要）</label>
+    <label class="check"><input name="autoCheckUpdates" type="checkbox"> 启动时自动检查 GitHub Releases 更新</label>
+    <div id="update-row">
+      <button type="button" id="update-action">检查更新</button>
+      <span id="update-status" class="muted"></span>
+    </div>
     <p id="settings-note" class="muted"></p>
     <menu>
       <button value="cancel" formnovalidate>取消</button>
