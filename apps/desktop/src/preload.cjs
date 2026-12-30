@@ -14,4 +14,6 @@ contextBridge.exposeInMainWorld("kb", {
   latestConversation: () => ipcRenderer.invoke("chat:latest"),
   newConversation: () => ipcRenderer.invoke("chat:new"),
   onToken: (cb) => ipcRenderer.on("chat:token", (_e, token) => cb(token)),
+  onScanProgress: (cb) => ipcRenderer.on("scan:progress", (_e, progress) => cb(progress)),
+  onScanError: (cb) => ipcRenderer.on("scan:error", (_e, message) => cb(message)),
 });

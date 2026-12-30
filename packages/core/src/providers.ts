@@ -6,22 +6,34 @@ export type SecretResolver = (secretRef: string) => Promise<string | undefined>;
 export type EmbedFn = (texts: string[], kind: "query" | "document") => Promise<Float32Array[]>;
 export type RerankFn = (query: string, documents: string[]) => Promise<{ index: number; score: number }[]>;
 
+const REQUEST_TIMEOUT_MS = 60_000;
+
 async function postJson(url: string, body: unknown, apiKey?: string): Promise<Record<string, unknown>> {
   const headers: Record<string, string> = { "content-type": "application/json" };
   if (apiKey) headers.authorization = `Bearer ${apiKey}`;
   let lastError: unknown;
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
-      const resp = await fetch(url, { method: "POST", headers, body: JSON.stringify(body) });
+      const resp = await fetch(url, {
+        method: "POST", headers, body: JSON.stringify(body),
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      });
       if (resp.status === 429 || resp.status >= 500) {
         lastError = new Error(`HTTP ${resp.status} from ${url}`);
         await new Promise((r) => setTimeout(r, 500 * 2 ** attempt));
         continue;
       }
-      if (!resp.ok) throw new Error(`HTTP ${resp.status} from ${url}: ${(await resp.text()).slice(0, 300)}`);
+      if (!resp.ok) {
+        const err = new Error(`HTTP ${resp.status} from ${url}: ${(await resp.text()).slice(0, 300)}`);
+        (err as { nonRetryable?: boolean }).nonRetryable = true;
+        throw err;
+      }
       return (await resp.json()) as Record<string, unknown>;
     } catch (err) {
-      lastError = err;
+      if ((err as { nonRetryable?: boolean })?.nonRetryable) throw err;
+      lastError = (err as { name?: string })?.name === "TimeoutError"
+        ? new Error(`请求超时（${REQUEST_TIMEOUT_MS / 1000} 秒无响应）：${url}。请检查网络、baseUrl 与模型服务状态。`)
+        : err;
       await new Promise((r) => setTimeout(r, 500 * 2 ** attempt));
     }
   }

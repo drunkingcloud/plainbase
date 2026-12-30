@@ -1,7 +1,7 @@
 // Electron 主进程：进程内直调 core（一库三入口的 GUI 入口）。
 // API Key 优先存系统凭据管理器（@napi-rs/keyring），不可用时回退 safeStorage 加密落盘。
 import { app, BrowserWindow, dialog, ipcMain, safeStorage } from "electron";
-import { readFileSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
+import { readFileSync, writeFileSync, existsSync, mkdirSync, appendFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { basename, join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -39,6 +39,13 @@ const secretStore = createSecretStore({ keyringEntry: loadKeyringEntry(), safeSt
 let legacyKeyEncrypted = "";
 
 function configPath() { return join(app.getPath("userData"), "config.json"); }
+function logPath() { return join(app.getPath("userData"), "plainbase.log"); }
+// 错误落盘：界面只显示摘要，完整堆栈进日志，用户可把日志发给开发者排查。
+function logError(context, err) {
+  const line = `[${new Date().toISOString()}] ${context}: ${err?.stack ?? err}\n`;
+  try { appendFileSync(logPath(), line); } catch { /* 日志写失败不掩盖原错误 */ }
+  console.error(context, err);
+}
 function dbPath() { return join(app.getPath("userData"), "kb.db"); }
 
 function loadConfig() {
@@ -94,10 +101,16 @@ async function scanCurrent() {
   const deps = modelDeps();
   kb.upsertNotebook(notebookId(), notebookId(), config.notebookPath);
   kb.setCloudIndexingConsent(notebookId(), config.cloudConsent);
-  return scanNotebook({
-    kb, notebookId: notebookId(), rootPath: config.notebookPath,
-    embed: deps.embed, embeddingProfileId: deps.embeddingProfileId, embeddingIsLocal: deps.isLocal,
-  });
+  try {
+    return await scanNotebook({
+      kb, notebookId: notebookId(), rootPath: config.notebookPath,
+      embed: deps.embed, embeddingProfileId: deps.embeddingProfileId, embeddingIsLocal: deps.isLocal,
+      onProgress: (progress) => win?.webContents.send("scan:progress", progress),
+    });
+  } catch (err) {
+    logError("扫描/索引失败", err);
+    throw new Error(`${err.message ?? err}（详细日志：${logPath()}）`);
+  }
 }
 
 
@@ -255,7 +268,9 @@ app.whenReady().then(() => {
   });
   win.loadFile(join(import.meta.dirname, "renderer", "index.html"));
   if (config.notebookPath && existsSync(config.notebookPath)) {
-    scanCurrent().catch((err) => console.error("启动扫描失败:", err.message));
+    win.webContents.once("did-finish-load", () => {
+      scanCurrent().catch((err) => win?.webContents.send("scan:error", String(err.message ?? err)));
+    });
   }
 });
 

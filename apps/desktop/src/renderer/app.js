@@ -117,12 +117,35 @@ async function refreshConfig() {
   return config;
 }
 
+const PHASE_LABEL = {
+  walking: "正在扫描目录", indexing: "正在索引", embedding: "正在生成向量（调用 embedding 模型）",
+  unchanged: "未变更，跳过", skipped: "已跳过", done: "完成",
+};
+let scanStartedAt = 0;
+window.kb.onScanProgress((p) => {
+  if (!scanStartedAt) scanStartedAt = Date.now();
+  const secs = Math.round((Date.now() - scanStartedAt) / 1000);
+  const file = p.currentFile ? `：${p.currentFile}` : "";
+  $("scan-status").textContent =
+    `${PHASE_LABEL[p.phase] ?? p.phase} ${p.doneFiles}/${p.totalFiles} 个文件，已嵌入 ${p.embeddedChunks} 片（已用 ${secs} 秒）${file}`;
+  if (p.phase === "done") scanStartedAt = 0;
+});
+window.kb.onScanError((message) => {
+  scanStartedAt = 0;
+  $("scan-status").textContent = `扫描失败：${message}`;
+});
+function beginScan() {
+  scanStartedAt = Date.now();
+  $("scan-status").textContent = "正在扫描目录…";
+}
 function reportScan(scan) {
+  scanStartedAt = 0;
   $("scan-status").textContent =
     `已索引 ${scan.indexed.length} 个文件，未变 ${scan.unchanged.length}，跳过 ${scan.skipped.length}，嵌入 ${scan.embeddedChunks} 片。`;
 }
 
 $("pick-notebook").addEventListener("click", async () => {
+  beginScan();
   try {
     const result = await window.kb.pickNotebook();
     if (!result) return;
@@ -130,14 +153,15 @@ $("pick-notebook").addEventListener("click", async () => {
     await refreshConfig();
     await refreshSources();
     await restoreConversation();
-  } catch (err) { $("scan-status").textContent = String(err.message ?? err); }
+  } catch (err) { scanStartedAt = 0; $("scan-status").textContent = `失败：${err.message ?? err}`; }
 });
 
 $("rescan").addEventListener("click", async () => {
+  beginScan();
   try {
     reportScan(await window.kb.scan());
     await refreshSources();
-  } catch (err) { $("scan-status").textContent = String(err.message ?? err); }
+  } catch (err) { scanStartedAt = 0; $("scan-status").textContent = `失败：${err.message ?? err}`; }
 });
 
 $("gen-insights").addEventListener("click", async () => {
@@ -184,6 +208,7 @@ $("save-settings").addEventListener("click", async (event) => {
     cloudConsent: form.cloudConsent.checked,
   });
   dialog.close();
+  beginScan();
   try {
     reportScan(await window.kb.scan());
     await refreshSources();

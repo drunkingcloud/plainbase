@@ -45,7 +45,16 @@ await assert.rejects(
 );
 kb.setCloudIndexingConsent("nb1", true);
 
-const result = await scanNotebook({ kb, notebookId: "nb1", rootPath: root, embed: fakeEmbed, embeddingProfileId: "fake", embeddingIsLocal: false });
+const progressEvents = [];
+const result = await scanNotebook({
+  kb, notebookId: "nb1", rootPath: root, embed: fakeEmbed, embeddingProfileId: "fake", embeddingIsLocal: false,
+  onProgress: (p) => progressEvents.push(p),
+});
+assert.ok(progressEvents.length > 0, "扫描必须上报进度");
+assert.equal(progressEvents[0].phase, "walking");
+assert.equal(progressEvents.at(-1).phase, "done");
+assert.equal(progressEvents.at(-1).doneFiles, progressEvents.at(-1).totalFiles);
+assert.ok(progressEvents.some((p) => p.phase === "embedding" && p.currentFile), "embedding 阶段须带当前文件名");
 assert.equal(result.indexed.length, 4, `应索引 4 个文件，实际 ${result.indexed}`);
 assert.equal(result.skipped.length, 1, ".kbignore 应排除 1 个文件");
 assert.ok(result.embeddedChunks >= 4, "应嵌入全部切片");

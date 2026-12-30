@@ -4,6 +4,9 @@
 
 ## [Unreleased]
 
+### Fixed
+- 导入/索引无进度、失败无报告（Li Windows 真机首测反馈）：core `scanNotebook` 新增 `onProgress` 回调（阶段/文件数/当前文件/已嵌入片数），桌面端经 IPC 实时显示进度与已用秒数；模型请求加 60 秒超时，HTTP 4xx 不再重试；扫描错误完整堆栈落盘 `userData/plainbase.log`，界面显示错误摘要与日志路径；启动自动扫描的错误也回显界面（此前只进 console）。
+
 ### Changed
 - MCP 传输层换官方 SDK（`@modelcontextprotocol/sdk` 1.32.3 + zod）：删除手写 stdio JSON-RPC 分发，`kb --mcp` 改用 McpServer + StdioServerTransport 注册四工具；工具逻辑与 scope 锁死语义不变。新增 SDK Client 真实拉起子进程的冒烟测试（initialize/tools/list/tools/call/错误参数）。
 

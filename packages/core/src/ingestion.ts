@@ -37,6 +37,15 @@ async function walk(dir: string): Promise<string[]> {
   return out;
 }
 
+export interface ScanProgress {
+  phase: "walking" | "indexing" | "embedding" | "unchanged" | "skipped" | "done";
+  totalFiles: number;
+  doneFiles: number;
+  currentFile?: string;
+  indexedFiles: number;
+  embeddedChunks: number;
+}
+
 export interface ScanDeps {
   kb: KnowledgeBase;
   notebookId: string;
@@ -44,6 +53,7 @@ export interface ScanDeps {
   embed?: EmbedFn;
   embeddingProfileId?: string;
   embeddingIsLocal?: boolean;
+  onProgress?: (progress: ScanProgress) => void;
 }
 
 export async function scanNotebook(deps: ScanDeps): Promise<ScanResult> {
@@ -58,12 +68,23 @@ export async function scanNotebook(deps: ScanDeps): Promise<ScanResult> {
   const ignored = ignoreMatcher(patterns);
 
   const result: ScanResult = { indexed: [], unchanged: [], skipped: [], embeddedChunks: 0 };
-  for (const fullPath of await walk(rootPath)) {
+  const files = await walk(rootPath);
+  const report = (phase: ScanProgress["phase"], doneFiles: number, currentFile?: string) =>
+    deps.onProgress?.({
+      phase, totalFiles: files.length, doneFiles, currentFile,
+      indexedFiles: result.indexed.length, embeddedChunks: result.embeddedChunks,
+    });
+  report("walking", 0);
+  let doneFiles = 0;
+  for (const fullPath of files) {
     const relPath = relative(rootPath, fullPath);
     if (ignored(relPath)) {
       result.skipped.push({ path: relPath, reason: ".kbignore" });
+      doneFiles += 1;
+      report("skipped", doneFiles, relPath);
       continue;
     }
+    report("indexing", doneFiles, relPath);
     const bytes = await readFile(fullPath);
     const sha256 = createHash("sha256").update(bytes).digest("hex");
     const { text, encoding } = decodeText(bytes);
@@ -71,14 +92,20 @@ export async function scanNotebook(deps: ScanDeps): Promise<ScanResult> {
     const chunkIds = kb.indexFile(notebookId, relPath, sha256, encoding, chunks);
     if (chunkIds === null) {
       result.unchanged.push(relPath);
+      doneFiles += 1;
+      report("unchanged", doneFiles, relPath);
       continue;
     }
     result.indexed.push(relPath);
     if (deps.embed && deps.embeddingProfileId && chunkIds.length) {
+      report("embedding", doneFiles, relPath);
       const vectors = await deps.embed(chunks.map((c) => c.text), "document");
       kb.storeEmbeddings(deps.embeddingProfileId, chunkIds.map((chunkId, i) => ({ chunkId, vector: vectors[i] })));
       result.embeddedChunks += chunkIds.length;
     }
+    doneFiles += 1;
+    report("indexing", doneFiles, relPath);
   }
+  report("done", doneFiles);
   return result;
 }
