@@ -85,3 +85,15 @@
 - 以为：扫描是一个 await，完成后在状态栏报结果就够了；错误有 catch 显示。
 - 实测：导入文档后界面长时间停在原地，无进度、无阶段、无错误，用户无法区分「在跑」与「死了」。根因叠加：scan 全程无进度事件；模型 fetch 无超时，网络/服务异常时可无限挂起；启动扫描错误只写 console。
 - 对策：core 扫描上报结构化进度（phase/文件数/当前文件/嵌入片数），桌面端实时渲染并显示已用时间；所有模型请求设超时；错误堆栈落盘日志、界面给摘要与日志路径。长任务的进度与错误通道是功能本身，不是装饰。
+
+## 15. `notebookId` 改路径哈希后撞上旧 `notebooks.name` UNIQUE 约束（2026-12-30，Windows 真机 Live Bridge 首测）
+
+- 以为：将 `notebookId()` 从目录名改为规范化路径 SHA-256 前 12 位即可防止同名目录撞库。
+- 实测：旧 `kb.db` 中已有 `id = "test", name = "test", root_path = "E:\\Workspace\\Projects\\Plainbase\\test"`，新版再次选择该目录时按新哈希插入同 `name` 记录，触发 `UNIQUE constraint failed: notebooks.name`。
+- 对策：`db.ts` 新增 `findNotebookIdByRootPath()`，桌面端 `notebookId()` 优先复用同路径旧 `id`（保留历史切片/对话/引用）；`upsertNotebook()` 对不同 `id` 的重名情况自动追加后缀，避免不同路径同名目录再次撞约束。
+
+## 16. 增量扫描只看 SHA-256 跳过，缺向量/换模型后永远补不上（2026-12-30，Windows 真机复测）
+
+- 以为：文件 SHA-256 与库内一致就说明索引完整，直接 `continue`。
+- 实测：历史导入中断或早期纯 FTS 入库后（1 文件 / 534 切片 / 0 向量），再次点击「重新扫描」在 0 秒内返回 `完成 1/1 个文件，已嵌入 0 片`，无法补齐向量（切换 embedding 模型后也会遇到同样问题）。
+- 对策：`db.ts` 新增 `missingEmbeddingChunks(notebookId, relPath, profileId)`，`ingestion.ts` 在 `chunkIds === null` 时检查并自动补算当前 `embeddingProfileId` 缺失的向量。

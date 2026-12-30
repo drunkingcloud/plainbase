@@ -91,6 +91,19 @@ export async function scanNotebook(deps: ScanDeps): Promise<ScanResult> {
     const chunks = chunkText(normalizeNewlines(text));
     const chunkIds = kb.indexFile(notebookId, relPath, sha256, encoding, chunks);
     if (chunkIds === null) {
+      if (deps.embed && deps.embeddingProfileId) {
+        const missing = kb.missingEmbeddingChunks(notebookId, relPath, deps.embeddingProfileId);
+        if (missing.length) {
+          report("embedding", doneFiles, relPath);
+          const vectors = await deps.embed(missing.map((m) => m.text), "document");
+          kb.storeEmbeddings(deps.embeddingProfileId, missing.map((m, i) => ({ chunkId: m.chunkId, vector: vectors[i] })));
+          result.embeddedChunks += missing.length;
+          result.indexed.push(relPath);
+          doneFiles += 1;
+          report("indexing", doneFiles, relPath);
+          continue;
+        }
+      }
       result.unchanged.push(relPath);
       doneFiles += 1;
       report("unchanged", doneFiles, relPath);
