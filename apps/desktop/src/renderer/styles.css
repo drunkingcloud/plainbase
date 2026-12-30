@@ -109,3 +109,6 @@ dialog menu { display: flex; justify-content: flex-end; gap: 8px; padding: 0; }
 #mode-badge { font-size: 12px; }
 #new-chat { margin: 0; font-size: 12px; }
 .msg .mode-tag { color: #888; font-size: 11px; margin-bottom: 6px; }
+#test-row, #update-row { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+#test-row button, #update-row button { margin: 0; }
+#settings-test-result { font-size: 12px; line-height: 1.6; margin-bottom: 10px; word-break: break-word; }

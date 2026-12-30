@@ -9,6 +9,9 @@
 - 核心引擎修复：`chunker.ts` 跳级标题过滤空洞；`db.ts` 增加 `PRAGMA busy_timeout = 5000`、更新文件清空旧 `summary`/`suggested_questions`、`vectorSearch` 过滤维度不匹配行；`retrieval.ts` 增加多文件单文件占槽上限、邻片去重合并并统一按 `(file, startLine, chunkId)` 升序重排；`chat.ts` 修复超长单行硬切在全文直读下产生空壳段、`parseCitationNumbers` 支持 `[1, 2]` 并过滤越界编号、忽略裸 `[N]`、升级双语提示词与历史引用清理、`streamChat` 透出 `reasoning_content` 与 `AbortSignal` 并去除前导空行。
 - 桌面端修复：`main.mjs` 将 `notebookId` 改为规范化路径 SHA-256 前 12 位防撞库、`isLocalUrl` 改用 `new URL().hostname`、为 `chat:ask` 与 `insights:generate` 补全云端同意门禁、废除空勾选退化为全选、启用 `neighborRadius: 1`、新增 `chat:abort`/`chat:list`/`chat:get` 与 `requestId` 流式竞态隔离、隐藏默认英文菜单栏并开启 `sandbox: true` 及外链拦截。
 - 渲染层改造：右侧原文抽屉默认收起（点击引用展开、`Esc` 收起）、新增思考过程折叠块与阶段提示、红色「停止」按钮、中文输入法回车防误发、消息操作栏（复制 / 存为笔记 / 参考来源）、历史对话下拉切换、来源「全选非AI笔记 / 清空」与 0 来源禁用提问、路径单行省略与设置按钮置底、渲染前 HTML 转义防 XSS。
+- 修复重新选择已索引目录报 `UNIQUE constraint failed: notebooks.name`（Windows 真机 Live Bridge 实测发现）：`db.ts` 新增 `findNotebookIdByRootPath()`，`upsertNotebook()` 在不同 `id` 撞名时自动追加后缀区分；桌面端 `notebookId()` 优先按规范化路径复用库内旧 `id`，保留既有切片、向量、对话与引用数据；`test-core.mjs` 补充回归测试。
+- 修复文件哈希未变但向量缺失时「重新扫描」永远跳过（0 向量问题）：`db.ts` 新增 `missingEmbeddingChunks()`，`ingestion.ts` 在 `indexFile` 返回 `null` 时检查并自动补算当前 `embeddingProfileId` 缺失的向量（换模型或历史导入中断后点重新扫描即可恢复）；`test-core.mjs` 补充回归测试。
+- 桌面端设置页体验优化：保存按钮由「保存并重新扫描」改为「保存」，仅当 `baseUrl` / `embedModel` 变更、`cloudConsent` 由关变开或首次填入 `apiKey` 时才自动触发扫描（更换 `chatModel` / `rerankModel` / `fullReadMaxTokens` / `autoCheckUpdates` 即刻生效不重扫）；新增「测试连接」按钮（`config:test` IPC），按当前表单值并行检测 embedding / rerank / chat 连通性与耗时，仅发送 `"ping"`/`"hi"`、不上传笔记内容、不返回 API Key。
 - 测试与文档：修复 `test-mcp-sdk.mjs` 在 Windows 下调用 `mkdir` 报错（改用 `mkdirSync`）；`test-core.mjs` 补充 5 项回归测试；对齐 `PROJECT.md`、`SPEC.md`、`docs/HANDOFF.md` 与 `CHANGELOG.md`。
 
 ### Added

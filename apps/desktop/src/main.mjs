@@ -107,8 +107,10 @@ const activeChats = new Map();
 
 function notebookId() {
   if (!config.notebookPath) return "default";
-  const normalized = resolve(config.notebookPath).toLowerCase();
-  return createHash("sha256").update(normalized).digest("hex").slice(0, 12);
+  const normalized = resolve(config.notebookPath);
+  const existing = kb?.findNotebookIdByRootPath?.(normalized);
+  if (existing) return existing;
+  return createHash("sha256").update(normalized.toLowerCase()).digest("hex").slice(0, 12);
 }
 
 function notebookName() {
@@ -218,6 +220,76 @@ function registerIpc() {
     }
     saveConfig();
     return configView();
+  });
+  ipcMain.handle("config:test", async (_e, draft = {}) => {
+    const baseUrl = String(draft.baseUrl ?? config.baseUrl ?? "").trim().replace(/\/+$/, "");
+    const embedModel = String(draft.embedModel ?? "").trim();
+    const rerankModel = String(draft.rerankModel ?? "").trim();
+    const chatModel = String(draft.chatModel ?? "").trim();
+    const draftKey = String(draft.apiKey ?? "").trim();
+    const effectiveKey = draftKey || apiKey || "";
+    const local = isLocalUrl(baseUrl);
+    const resolveSecret = async () => effectiveKey || undefined;
+    if (!baseUrl) {
+      return { ok: false, results: [{ slot: "api", ok: false, ms: 0, detail: "请先填写 API Base URL" }] };
+    }
+    const runProbe = async (slot, fn) => {
+      const start = Date.now();
+      try {
+        const detail = await fn();
+        return { slot, ok: true, ms: Date.now() - start, detail };
+      } catch (err) {
+        const msg = String(err?.message ?? err).slice(0, 180);
+        return { slot, ok: false, ms: Date.now() - start, detail: msg };
+      }
+    };
+    const tasks = [];
+    if (embedModel) {
+      tasks.push(runProbe("embedding", async () => {
+        const embed = createEmbedder({
+          id: "probe", provider: local ? "ollama" : "openai-compatible",
+          baseUrl, model: embedModel, secretRef: "main",
+          dimensions: 0, batchSize: 1, queryPrefix: "", documentPrefix: "", isLocal: local,
+        }, resolveSecret);
+        const vecs = await embed(["ping"], "query");
+        return `可用（${vecs[0]?.length ?? 0} 维）`;
+      }));
+    } else {
+      tasks.push(Promise.resolve({ slot: "embedding", ok: true, skipped: true, ms: 0, detail: "未填写，将退化为纯 FTS 检索" }));
+    }
+    if (rerankModel) {
+      if (local) {
+        tasks.push(Promise.resolve({ slot: "rerank", ok: true, skipped: true, ms: 0, detail: "本地模式自动跳过 rerank" }));
+      } else {
+        tasks.push(runProbe("rerank", async () => {
+          const rerank = createReranker({ enabled: true, baseUrl, model: rerankModel, secretRef: "main" }, resolveSecret);
+          const ranked = await rerank("ping", ["ping"]);
+          return `可用（返回 ${ranked.length} 条）`;
+        }));
+      }
+    } else {
+      tasks.push(Promise.resolve({ slot: "rerank", ok: true, skipped: true, ms: 0, detail: "已关闭" }));
+    }
+    if (chatModel) {
+      tasks.push(runProbe("chat", async () => {
+        const endpoint = local ? `${baseUrl}/api/chat` : `${baseUrl}/chat/completions`;
+        const headers = { "content-type": "application/json" };
+        if (!local && effectiveKey) headers.authorization = `Bearer ${effectiveKey}`;
+        const body = local
+          ? { model: chatModel, messages: [{ role: "user", content: "hi" }], stream: false, options: { num_predict: 8 } }
+          : { model: chatModel, messages: [{ role: "user", content: "hi" }], stream: false, max_tokens: 8 };
+        const res = await fetch(endpoint, { method: "POST", headers, body: JSON.stringify(body), signal: AbortSignal.timeout(15000) });
+        if (!res.ok) {
+          const text = await res.text().catch(() => "");
+          throw new Error(`HTTP ${res.status}${text ? `: ${text.slice(0, 120)}` : ""}`);
+        }
+        return "可用";
+      }));
+    } else {
+      tasks.push(Promise.resolve({ slot: "chat", ok: false, ms: 0, detail: "未填写 Chat 模型" }));
+    }
+    const results = await Promise.all(tasks);
+    return { ok: results.every((r) => r.ok), results };
   });
   ipcMain.handle("notebook:pick", async () => {
     const result = await dialog.showOpenDialog(win, { properties: ["openDirectory"] });

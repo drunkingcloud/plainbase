@@ -125,10 +125,34 @@ export class KnowledgeBase {
     return rows.some((r) => r.compile_options === "ENABLE_FTS5");
   }
 
+  findNotebookIdByRootPath(rootPath: string): string | null {
+    const normalize = (p: string) => p.replace(/[\\/]+$/, "").toLowerCase();
+    const target = normalize(rootPath);
+    if (!target) return null;
+    const rows = this.db.prepare("SELECT id, root_path FROM notebooks").all() as { id: string; root_path: string }[];
+    const match = rows.find((r) => normalize(r.root_path) === target);
+    return match ? match.id : null;
+  }
+
   upsertNotebook(id: string, name: string, rootPath: string): void {
-    this.db.prepare(
-      "INSERT INTO notebooks(id, name, root_path) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET name = excluded.name, root_path = excluded.root_path",
-    ).run(id, name, rootPath);
+    const byId = this.db.prepare("SELECT id, name FROM notebooks WHERE id = ?").get(id) as { id: string; name: string } | undefined;
+    if (byId) {
+      const nameTaken = this.db.prepare("SELECT id FROM notebooks WHERE name = ? AND id != ?").get(name, id) as { id: string } | undefined;
+      const finalName = nameTaken ? byId.name : name;
+      this.db.prepare("UPDATE notebooks SET name = ?, root_path = ? WHERE id = ?").run(finalName, rootPath, id);
+      return;
+    }
+    let finalName = name;
+    const isTaken = (n: string) => Boolean(this.db.prepare("SELECT 1 FROM notebooks WHERE name = ?").get(n));
+    if (isTaken(finalName)) {
+      const suffix = id.slice(0, 6);
+      finalName = `${name} (${suffix})`;
+      let seq = 2;
+      while (isTaken(finalName)) {
+        finalName = `${name} (${suffix}-${seq++})`;
+      }
+    }
+    this.db.prepare("INSERT INTO notebooks(id, name, root_path) VALUES (?, ?, ?)").run(id, finalName, rootPath);
   }
 
   listNotebooks(): {
@@ -219,6 +243,17 @@ export class KnowledgeBase {
       this.db.exec("ROLLBACK");
       throw err;
     }
+  }
+
+  missingEmbeddingChunks(notebookId: string, relPath: string, profileId: string): { chunkId: number; text: string }[] {
+    return this.db.prepare(`
+      SELECT c.id AS chunkId, c.text AS text
+      FROM chunks c
+      JOIN files f ON f.id = c.file_id
+      LEFT JOIN embeddings e ON e.chunk_id = c.id AND e.profile_id = ?
+      WHERE f.notebook_id = ? AND f.rel_path = ? AND e.chunk_id IS NULL
+      ORDER BY c.seq
+    `).all(profileId, notebookId, relPath) as { chunkId: number; text: string }[];
   }
 
   storeEmbeddings(profileId: string, entries: { chunkId: number; vector: Float32Array }[]): void {

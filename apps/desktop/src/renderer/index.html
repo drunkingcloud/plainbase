@@ -66,6 +66,11 @@
     <label>API Key（留空保持不变）<input name="apiKey" type="password" autocomplete="off"></label>
     <label class="check"><input name="cloudConsent" type="checkbox"> 允许把本地文本发送到云端接口（embedding / rerank / chat / 摘要）</label>
     <label class="check"><input name="autoCheckUpdates" type="checkbox"> 启动时自动检查 GitHub Releases 更新</label>
+    <div id="test-row">
+      <button type="button" id="test-connection">测试连接</button>
+      <span id="settings-test-summary" class="muted">仅发送 "ping"/"hi"，不上传笔记内容</span>
+    </div>
+    <div id="settings-test-result" class="muted"></div>
     <div id="update-row">
       <button type="button" id="update-action">检查更新</button>
       <span id="update-status" class="muted"></span>
@@ -73,7 +78,7 @@
     <p id="settings-note" class="muted"></p>
     <menu>
       <button value="cancel" formnovalidate>取消</button>
-      <button id="save-settings" value="save">保存并重新扫描</button>
+      <button id="save-settings" value="save">保存</button>
     </menu>
   </form>
 </dialog>

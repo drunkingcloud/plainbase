@@ -3,6 +3,7 @@ const { contextBridge, ipcRenderer } = require("electron");
 contextBridge.exposeInMainWorld("kb", {
   getConfig: () => ipcRenderer.invoke("config:get"),
   setConfig: (next) => ipcRenderer.invoke("config:set", next),
+  testConfig: (draft) => ipcRenderer.invoke("config:test", draft),
   pickNotebook: () => ipcRenderer.invoke("notebook:pick"),
   scan: () => ipcRenderer.invoke("notebook:scan"),
   listSources: () => ipcRenderer.invoke("sources:list"),

@@ -221,5 +221,31 @@ assert.equal(kb.listFiles({ notebookId: "nb1" }).find((f) => f.id === archFile.i
 kb.indexFile("nb1", "架构.md", "new-sha-for-reset-test", "utf-8", chunkText("# 新架构\n\n更新内容。\n"));
 assert.equal(kb.listFiles({ notebookId: "nb1" }).find((f) => f.id === archFile.id).summary, null, "更新文件后旧摘要必须清空");
 
+// 6. 旧笔记本路径兼容复用 + 同名不同目录防 UNIQUE 冲突
+assert.equal(kb.findNotebookIdByRootPath(`${root.toUpperCase()}/`), "nb1", "findNotebookIdByRootPath 应忽略大小写与尾部斜杠");
+assert.equal(kb.findNotebookIdByRootPath("/nonexistent/path"), null, "未知路径应返回 null");
+kb.upsertNotebook("abc123def456", "测试库", `${root}-other`);
+const allNbs = kb.listNotebooks();
+const otherNb = allNbs.find((n) => n.id === "abc123def456");
+assert.ok(otherNb, "同名不同 id 笔记本应成功写入且不撞 UNIQUE");
+assert.notEqual(otherNb.name, "测试库", "重名时应自动追加区分后缀");
+
+// 7. 哈希未变但缺失向量时，重新扫描应自动补算缺失向量
+const backfillKb = new KnowledgeBase(":memory:");
+backfillKb.upsertNotebook("bf", "补算测试", root);
+backfillKb.setCloudIndexingConsent("bf", true);
+const firstScan = await scanNotebook({ kb: backfillKb, notebookId: "bf", rootPath: root });
+assert.equal(firstScan.embeddedChunks, 0, "首次无 embed 扫描不应生成向量");
+assert.ok(firstScan.indexed.length > 0, "首次扫描应建立切片");
+const secondScan = await scanNotebook({
+  kb: backfillKb, notebookId: "bf", rootPath: root, embed: fakeEmbed, embeddingProfileId: "fake-bf", embeddingIsLocal: true,
+});
+assert.ok(secondScan.embeddedChunks > 0, "哈希未变但缺向量时，重新扫描应自动补算向量");
+const thirdScan = await scanNotebook({
+  kb: backfillKb, notebookId: "bf", rootPath: root, embed: fakeEmbed, embeddingProfileId: "fake-bf", embeddingIsLocal: true,
+});
+assert.equal(thirdScan.embeddedChunks, 0, "向量补齐后再次扫描应跳过");
+backfillKb.close();
+
 kb.close();
 console.log("全部测试通过: FTS5 / 同意门禁 / .kbignore / GBK / 增量 / chunker 行号 / 4 工具 / scope 隔离 / 双模式路由 / 全文拼装 / 对话持久化 / 回归用例");

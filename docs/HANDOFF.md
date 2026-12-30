@@ -26,6 +26,9 @@ Windows 本地极简 RAG 知识库（仅 txt/md），全栈 TypeScript + Electro
 - 导入进度与错误报告已补（2026-12-30，Li Windows 真机首测反馈导入后界面停滞无进度无错误）：core scanNotebook onProgress 回调、桌面端 IPC 实时进度（阶段/文件数/当前文件/已嵌入/已用秒数）、模型请求 60 秒超时、HTTP 4xx 不重试、错误堆栈落盘 userData/plainbase.log 且界面显示日志路径、启动扫描错误回显界面。离线测试扩充进度事件断言并全过；修复版待 Li 拉取后真机复测。
 - 自动更新与 Windows 发版 workflow 已接线（2026-12-30）：apps/desktop 安装 `electron-updater`、在 `package.json` 添加 GitHub `publish` 配置，新增 `apps/desktop/src/updater.mjs` 与设置页更新按钮/启动检查开关（NSIS 一键下载重启更新，Portable 回退 GitHub Releases API 提示下载，开发模式禁用，离线静默不报错）；新增 `.github/workflows/release.yml`（推送 `v*` Tag 自动在 `windows-latest` 构建并发布）。离线单测 `test-updater.mjs` 已过；尚未推送真实 Tag 验证在线更新。
 - MCP A+B 接管已落地（2026-12-30）：默认 `kb --mcp` 仍严格只有 4 个只读工具；加 `--admin` 额外注册 8 个运维工具 + 3 个 Live Bridge 工具；桌面端新增 `apps/desktop/src/bridge.mjs`（仅 `127.0.0.1` + 随机 Bearer Token + 拒 `Origin`）并实时捕获渲染层 warning/error 与主进程错误。`test-bridge.mjs` 与 `test-mcp-sdk.mjs`（含 `--admin`）通过。
+- 修复 `notebooks.name` UNIQUE 冲突（2026-12-30，Windows 真机 Live Bridge 首测发现）：`db.ts` 新增 `findNotebookIdByRootPath()`、`upsertNotebook()` 重名自动追加后缀；桌面端 `notebookId()` 优先复用同路径旧 `id`，保留历史数据；真机重启已验证复用 `id="test"` 且恢复对话。
+- 修复缺向量时增量扫描跳过不补算（2026-12-30，Windows 真机复测发现）：`db.ts` 新增 `missingEmbeddingChunks()`，`ingestion.ts` 在哈希未变时自动补算当前 `embeddingProfileId` 缺失的向量；`test-core.mjs` 回归已过，待桌面端重启后点「重新扫描」补齐 534 片向量。
+- 桌面端设置页优化（2026-12-30）：按需重扫（只改 `chatModel` / `rerankModel` / `fullReadMaxTokens` / `autoCheckUpdates` 不再触发扫描）；新增「测试连接」按钮并行探测 embedding / rerank / chat（15s 超时、仅发 `"ping"`/`"hi"`、不暴露 Key）。
 - 尚未做：30 题正式评测、Windows 真机验证、在 Windows 上跑 npm run dist:win 出 NSIS/portable 并验证凭据管理器真机读写（Linux VM 交叉构建已实测失败：缺 wine 且只装了 linux 版 keyring .node，Windows 上 npm install 会装 win32 版，故必须在 Windows 构建）。pnpm 未在 VM 安装（desktop 用 npm）。
 
 - 文档体系已补齐（2026-12-30，Li 批准整套方案）：SPEC.md（单一事实源）、docs/architecture.md、CHANGELOG.md、LICENSE（MIT，版权人 Li）、docs/pitfalls.md（13 条踩坑）、ROADMAP.md；README 补文档导航。核对发现：`--serve` HTTP 入口尚未实现（PROJECT.md 形态描述与实现不一致），SPEC/ROADMAP 已如实标注为规划项，PROJECT.md 待修正或保留为目标形态说明。

@@ -378,8 +378,10 @@ $("update-action").addEventListener("click", async () => {
 });
 
 const dialog = $("settings-dialog");
+let lastOpenedConfig = null;
 $("open-settings").addEventListener("click", async () => {
   const config = await refreshConfig();
+  lastOpenedConfig = { ...config };
   const form = $("settings-form");
   form.baseUrl.value = config.baseUrl;
   form.embedModel.value = config.embedModel;
@@ -390,24 +392,76 @@ $("open-settings").addEventListener("click", async () => {
   form.cloudConsent.checked = config.cloudConsent;
   form.autoCheckUpdates.checked = config.autoCheckUpdates !== false;
   $("settings-note").textContent = config.hasKey ? `已保存 API Key。${config.secretNote ?? ""}` : `尚未保存 API Key。${config.secretNote ?? ""}`;
+  $("settings-test-result").textContent = "";
+  $("settings-test-summary").textContent = '仅发送 "ping"/"hi"，不上传笔记内容';
   renderUpdateState(await window.kb.getUpdateState());
   dialog.showModal();
+});
+
+$("test-connection").addEventListener("click", async () => {
+  const form = $("settings-form");
+  const btn = $("test-connection");
+  const box = $("settings-test-result");
+  const summary = $("settings-test-summary");
+  btn.disabled = true;
+  summary.textContent = "正在检测…";
+  box.textContent = "";
+  try {
+    const res = await window.kb.testConfig({
+      baseUrl: form.baseUrl.value.trim(),
+      embedModel: form.embedModel.value.trim(),
+      rerankModel: form.rerankModel.value.trim(),
+      chatModel: form.chatModel.value.trim(),
+      apiKey: form.apiKey.value.trim(),
+    });
+    summary.textContent = res.ok ? "全部可用" : "部分或全部不可用";
+    for (const r of res.results ?? []) {
+      const line = document.createElement("div");
+      const icon = r.skipped ? "⏭" : r.ok ? "✅" : "❌";
+      const time = r.ms ? ` · ${r.ms}ms` : "";
+      line.textContent = `${icon} ${r.slot}: ${r.detail}${time}`;
+      box.appendChild(line);
+    }
+  } catch (err) {
+    summary.textContent = "检测失败";
+    box.textContent = String(err?.message ?? err);
+  } finally {
+    btn.disabled = false;
+  }
 });
 
 $("save-settings").addEventListener("click", async (event) => {
   event.preventDefault();
   const form = $("settings-form");
+  const nextBaseUrl = form.baseUrl.value.trim();
+  const nextEmbedModel = form.embedModel.value.trim();
+  const nextRerankModel = form.rerankModel.value.trim();
+  const nextChatModel = form.chatModel.value.trim();
+  const nextFullReadMaxTokens = Math.max(0, Number(form.fullReadMaxTokens.value) || 0);
+  const nextApiKey = form.apiKey.value.trim();
+  const nextCloudConsent = form.cloudConsent.checked;
+  const nextAutoCheckUpdates = form.autoCheckUpdates.checked;
+  const needsScan = !lastOpenedConfig
+    || nextBaseUrl !== lastOpenedConfig.baseUrl
+    || nextEmbedModel !== lastOpenedConfig.embedModel
+    || (!lastOpenedConfig.cloudConsent && nextCloudConsent)
+    || (!lastOpenedConfig.hasKey && Boolean(nextApiKey));
   await window.kb.setConfig({
-    baseUrl: form.baseUrl.value.trim(),
-    embedModel: form.embedModel.value.trim(),
-    rerankModel: form.rerankModel.value.trim(),
-    chatModel: form.chatModel.value.trim(),
-    fullReadMaxTokens: Math.max(0, Number(form.fullReadMaxTokens.value) || 0),
-    apiKey: form.apiKey.value.trim(),
-    cloudConsent: form.cloudConsent.checked,
-    autoCheckUpdates: form.autoCheckUpdates.checked,
+    baseUrl: nextBaseUrl,
+    embedModel: nextEmbedModel,
+    rerankModel: nextRerankModel,
+    chatModel: nextChatModel,
+    fullReadMaxTokens: nextFullReadMaxTokens,
+    apiKey: nextApiKey,
+    cloudConsent: nextCloudConsent,
+    autoCheckUpdates: nextAutoCheckUpdates,
   });
   dialog.close();
+  if (!needsScan) {
+    await refreshModeBadge();
+    $("scan-status").textContent = "设置已保存（无需重新扫描）";
+    return;
+  }
   beginScan();
   try {
     reportScan(await window.kb.scan());
