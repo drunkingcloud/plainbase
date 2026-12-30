@@ -1,6 +1,8 @@
-# Plainbase
+# PlainotebookLM
 
-Windows 本地极简 RAG 知识库：只支持 `.txt` / `.md`，文本对话体验对标 Gemini Notebook（原 NotebookLM）的 source grounding（源锚定）——回答只使用你选中的来源，每个论断带可点击引用，跳回原文行号。
+Windows 本地极简长文本知识库（原名 Plainbase）：只支持 `.txt` / `.md`，支持多笔记本独立管理、拖拽导入与多步翻书研究，文本对话体验对标 NotebookLM 的 source grounding（源锚定）——回答只使用你选中的来源，每个论断带可点击引用，跳回原文行号。
+
+> 个人开源项目，非 Google 官方产品，致敬 NotebookLM 的源锚定与多笔记本交互体验。
 
 ## 形态：一库三入口
 

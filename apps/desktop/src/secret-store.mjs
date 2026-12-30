@@ -3,7 +3,8 @@
 // Key 绝不以明文进配置文件或日志；本模块只返回后端状态与不含 Key 的说明。
 import { createRequire } from "node:module";
 
-export const KEYRING_SERVICE = "Plainbase";
+export const KEYRING_SERVICE = "PlainotebookLM";
+export const LEGACY_KEYRING_SERVICE = "Plainbase";
 export const KEYRING_ACCOUNT = "api-key";
 
 const BACKEND_NOTES = {
@@ -108,7 +109,22 @@ export function loadKeyringEntry(log = console) {
   try {
     const require = createRequire(import.meta.url);
     const { Entry } = require("@napi-rs/keyring");
-    return new Entry(KEYRING_SERVICE, KEYRING_ACCOUNT);
+    const primary = new Entry(KEYRING_SERVICE, KEYRING_ACCOUNT);
+    const legacy = new Entry(LEGACY_KEYRING_SERVICE, KEYRING_ACCOUNT);
+    return {
+      getPassword() {
+        const val = primary.getPassword();
+        if (val) return val;
+        const oldVal = legacy.getPassword();
+        if (oldVal) {
+          try { primary.setPassword(oldVal); } catch { /* 迁移失败不阻断读取 */ }
+          return oldVal;
+        }
+        return null;
+      },
+      setPassword(v) { return primary.setPassword(v); },
+      deletePassword() { return primary.deletePassword(); },
+    };
   } catch (err) {
     log.warn(`[secret-store] @napi-rs/keyring 加载失败，回退 safeStorage：${err.message}`);
     return null;

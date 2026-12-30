@@ -1,4 +1,4 @@
-# Plainbase
+# PlainotebookLM
 
 Windows 本地极简 RAG 知识库：只支持 `.txt` / `.md`，文本对话体验对标 Gemini Notebook（原 NotebookLM）的 source grounding（源锚定）。
 

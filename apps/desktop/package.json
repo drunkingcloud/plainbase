@@ -1,6 +1,6 @@
 {
   "name": "@kb/desktop",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "main": "src/main.mjs",
@@ -21,11 +21,11 @@
     "electron": "^45.8.3",
     "electron-builder": "^26.18.0"
   },
-  "description": "Plainbase — Windows 本地极简 RAG 知识库（仅 txt/md），源锚定对话与可点击引用",
+  "description": "PlainotebookLM — Windows 本地极简长文本知识库（仅 txt/md），源锚定多步翻书与可点击引用",
   "author": "Li",
   "build": {
-    "appId": "com.plainbase.app",
-    "productName": "Plainbase",
+    "appId": "com.plainotebooklm.app",
+    "productName": "PlainotebookLM",
     "asar": true,
     "asarUnpack": [
       "**/*.node",
@@ -58,10 +58,10 @@
     "nsis": {
       "oneClick": false,
       "allowToChangeInstallationDirectory": true,
-      "artifactName": "Plainbase-Setup-${version}.${ext}"
+      "artifactName": "PlainotebookLM-Setup-${version}.${ext}"
     },
     "portable": {
-      "artifactName": "Plainbase-Portable-${version}.${ext}"
+      "artifactName": "PlainotebookLM-Portable-${version}.${ext}"
     },
     "linux": {
       "target": [
@@ -69,13 +69,13 @@
       ],
       "icon": "build/icon.png",
       "category": "Office",
-      "executableName": "Plainbase"
+      "executableName": "PlainotebookLM"
     },
     "publish": [
       {
         "provider": "github",
         "owner": "drunkingcloud",
-        "repo": "plainbase"
+        "repo": "plainotebooklm"
       }
     ]
   }

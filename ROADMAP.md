@@ -1,4 +1,4 @@
-# Plainbase Roadmap
+# PlainotebookLM Roadmap
 
 方向承诺，非排期表。已完成项见 `CHANGELOG.md`；行为规格见 `SPEC.md`。
 

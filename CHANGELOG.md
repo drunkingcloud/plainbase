@@ -4,6 +4,11 @@
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-30
+
+### Changed
+- **项目更名为 PlainotebookLM**（仓库迁至 `drunkingcloud/plainotebooklm`，安装包更名为 `PlainotebookLM-Setup-0.2.0.exe` / `PlainotebookLM-Portable-0.2.0.exe`）：保持 `@kb/desktop` `userData` 目录不变以无缝继承旧 `kb.db`，系统凭据管理器自动兼容读取并迁移旧 `Plainbase` API Key。
+
 ### Fixed
 - 导入/索引无进度、失败无报告（Li Windows 真机首测反馈）：core `scanNotebook` 新增 `onProgress` 回调（阶段/文件数/当前文件/已嵌入片数），桌面端经 IPC 实时显示进度与已用秒数；模型请求加 60 秒超时，HTTP 4xx 不再重试；扫描错误完整堆栈落盘 `userData/plainbase.log`，界面显示错误摘要与日志路径；启动自动扫描的错误也回显界面（此前只进 console）。
 - 核心引擎修复：`chunker.ts` 跳级标题过滤空洞；`db.ts` 增加 `PRAGMA busy_timeout = 5000`、更新文件清空旧 `summary`/`suggested_questions`、`vectorSearch` 过滤维度不匹配行；`retrieval.ts` 增加多文件单文件占槽上限、邻片去重合并并统一按 `(file, startLine, chunkId)` 升序重排；`chat.ts` 修复超长单行硬切在全文直读下产生空壳段、`parseCitationNumbers` 支持 `[1, 2]` 并过滤越界编号、忽略裸 `[N]`、升级双语提示词与历史引用清理、`streamChat` 透出 `reasoning_content` 与 `AbortSignal` 并去除前导空行。
@@ -28,10 +33,10 @@
   - `packages/core/src/db.ts`：新增 `getNotebook()`、`renameNotebook()`、`deleteFile()`、`deleteNotebook()`（事务级联清理 `chunks_fts` / `chunks` / `embeddings` / `section_summaries` / `conversations`），并在 `test-core.mjs` 补齐跨笔记本隔离与级联清理回归单测。
   - `apps/desktop`：左栏新增多笔记本切换下拉框、「+ 新建」（自由笔记本托管目录 `userData/notebooks/<id>/` 或关联本地目录）、「管理」（重命名/删除，外部目录绝不删原文件）；支持「+ 导入文件」多选及左栏拖拽 `.txt`/`.md` 文件或文件夹导入（使用 Electron `webUtils.getPathForFile`），支持单篇来源「× 移除」；右上角历史对话栏新增「删除」按钮（确认后删除并自动切换下一条对话）。
 - 穷举研究协议（`grep_text` + 批量 `read_source`）与可编辑章节导览弹窗：
-  - `packages/core/src/db.ts`、`tools.ts`、`agent.ts`：新增受 `scope` 约束的全书多词字面扫描 `grepChunks()` / `grepText()`（排在翻书工具首位、按词统计命中行数、不走 Top-8 截断）与 `readSources()` 批量精读（单次最多 12 片）；`runAgenticChat()` 默认上限提升至 6 轮并升级为泛用穷举研究协议（多词全书扫描 → 批量核验上下文 → 区分实证与推测/提议/拒绝 → 防重计数）；外部 MCP 仍严格保持 4 工具契约不变。
+  - `packages/core/src/db.ts`、`tools.ts`、`agent.ts`：新增受 `scope` 约束的全书多词字面扫描 `grepChunks()` / `grepText()`（排在翻书工具首位、按词统计命中行数、不走 Top-8 截断）、`readSources()` 批量精读（单次最多 12 片）与内存研究台账工具 `record_finding`（自动按位置去重并分三档：直接实证 / 强推断 / 排除项）；`runAgenticChat()` 默认上限提升至 10 轮 / 32,000 字符预算，升级为多假设迭代追查协议（支持否定条件/隐含状态的第二波间接词扫描与跨章因果核验）；外部 MCP 仍严格保持 4 工具契约不变。
   - `packages/core/src/sections.ts` & `apps/desktop`：自动识别纯文本常见中英文章节行（如 `第X章` / `Chapter X`），6 点均匀采样 6,000 字生成 3–5 句高信息密度导览；生成完成后左栏按钮自动切换为「查看章节导览（N）」，点击打开弹窗支持逐节查看、手工编辑保存（`sections:update`）或确认后强制「重新生成全部」（`force: true`）。
 - MCP A+B 接管能力（`--admin` 显式开关，默认 4 个只读工具契约不变）：`apps/cli/src/kb.mjs` 新增 8 个数据库/运维工具（`list_notebooks`、`get_app_status`、`get_logs`、`scan_notebook`、`list_conversations`、`get_conversation`、`delete_conversation`、`save_note`）与 3 个 Live Bridge 工具（`desktop_status`、`desktop_logs`、`desktop_action`）；桌面端新增 `apps/desktop/src/bridge.mjs`（仅监听 `127.0.0.1`、随机 Bearer Token 写 `userData/bridge.json`、拒绝带 `Origin` 请求）并捕获渲染层 `console-message` warning/error 与主进程错误供实时查询。新增 `test-bridge.mjs` 并扩展 `test-mcp-sdk.mjs` 验证 `--admin`。
-- 桌面端自动更新（GitHub Releases）：接入 `electron-updater` 与 `publish` 配置（`drunkingcloud/plainbase`）；NSIS 安装版支持检查 → 下载进度 → 一键重启更新，Portable 便携版回退到 GitHub Releases API 比对版本号并打开下载页，开发模式禁用；新增启动自动检查开关（默认开启、离线静默失败）与离线单元测试 `apps/desktop/scripts/test-updater.mjs`。
+- 桌面端自动更新（GitHub Releases）：接入 `electron-updater` 与 `publish` 配置（`drunkingcloud/plainotebooklm`）；NSIS 安装版支持检查 → 下载进度 → 一键重启更新，Portable 便携版回退到 GitHub Releases API 比对版本号并打开下载页，开发模式禁用；新增启动自动检查开关（默认开启、离线静默失败）与离线单元测试 `apps/desktop/scripts/test-updater.mjs`。
 - 新增 `.github/workflows/release.yml`：推送 `v*` Tag 时在 `windows-latest` 自动运行 `npm run dist:win` 并发布 NSIS/Portable 安装包、`latest.yml` 与 `.blockmap` 到 GitHub Releases（尚未触发真实 Tag 验证）。
 
 ### Changed
@@ -47,7 +52,7 @@
 - electron-builder 打包配置：Windows NSIS + portable、asarUnpack 原生模块、core 经 extraResources 打入；Linux 打包产物冒烟通过（Windows 安装包须在 Windows 构建）。
 - 全文直读双模式：勾选来源估算 ≤ 30000 token 走全文带行号直读，超过走混合检索；界面模式徽标，文件变更自动退回检索。
 - 对话持久化：问答与引用快照落库、重开恢复最近对话、新建对话、历史上下文从库取。
-- 项目定名 **Plainbase**，推送 GitHub 公开仓库 drunkingcloud/plainbase（快照同步）。
+- 项目定名 **PlainotebookLM**，推送 GitHub 公开仓库 drunkingcloud/plainotebooklm（快照同步）。
 - Notebook 体验闭环：来源摘要 + 建议问题生成（可点击提问）、回答存为笔记（AI 笔记默认不勾选）。
 - 阶段二 Electron 三栏客户端首版：来源勾选 / 流式对话 / 原文抽屉、引用容错解析与点击跳原文、模型三槽位设置页；Electron 45.8.3 内置 Node 实测 FTS5 可用。
 

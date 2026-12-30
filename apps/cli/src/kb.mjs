@@ -22,7 +22,7 @@ const flag = (name, fallback) => {
 };
 
 const dbPath = process.env.KB_DB ?? "./kb.db";
-const userDataDir = process.env.PLAINBASE_USER_DATA ?? (dbPath === ":memory:" ? process.cwd() : dirname(resolve(dbPath)));
+const userDataDir = process.env.PLAINOTEBOOKLM_USER_DATA ?? process.env.PLAINBASE_USER_DATA ?? (dbPath === ":memory:" ? process.cwd() : dirname(resolve(dbPath)));
 const notebookName = flag("--notebook", "default");
 const notebookId = notebookName;
 const adminMode = args.includes("--admin");
@@ -153,7 +153,7 @@ async function main() {
 // 默认仅暴露 4 个只读检索工具（scope 构造时锁死，参数不接受 scope）；
 // 显式传入 --admin 时额外注册运维管理与桌面端 Live Bridge 控制工具。
 async function serveMcp(kb, deps, tools, { admin = false } = {}) {
-  const server = new McpServer({ name: "plainbase", version: "0.2.0" });
+  const server = new McpServer({ name: "plainotebooklm", version: "0.2.0" });
   const run = (name) => async (toolArgs) => tools.call(name, toolArgs ?? {});
   server.registerTool("list_sources", {
     description: "列出当前知识库中可检索的来源文件（相对路径、字符数、是否 AI 笔记、摘要）。",
@@ -192,7 +192,7 @@ async function serveMcp(kb, deps, tools, { admin = false } = {}) {
     });
 
     server.registerTool("get_app_status", {
-      description: "[admin] 查看 Plainbase 当前状态：数据库路径、FTS5、各表统计、脱敏 config.json 以及桌面端 Live Bridge 是否在线。",
+      description: "[admin] 查看 PlainotebookLM 当前状态：数据库路径、FTS5、各表统计、脱敏 config.json 以及桌面端 Live Bridge 是否在线。",
       inputSchema: {},
     }, async () => {
       const stats = kb.getStats();
@@ -206,7 +206,7 @@ async function serveMcp(kb, deps, tools, { admin = false } = {}) {
         stats,
         config: configInfo?.config ?? null,
         hasLegacyEncryptedKey: configInfo?.hasLegacyEncryptedKey ?? false,
-        logFileExists: existsSync(join(userDataDir, "plainbase.log")),
+        logFileExists: existsSync(join(userDataDir, "plainotebooklm.log")) || existsSync(join(userDataDir, "plainbase.log")),
         bridgeOnline: !bridgeRes.offline && !bridgeRes.error,
         bridge: bridgeRes.data ?? { error: bridgeRes.error },
       };
@@ -214,14 +214,16 @@ async function serveMcp(kb, deps, tools, { admin = false } = {}) {
     });
 
     server.registerTool("get_logs", {
-      description: "[admin] 读取 plainbase.log 末尾错误日志；若桌面端 Live Bridge 在线，同时合并返回渲染层/主进程实时内存日志。",
+      description: "[admin] 读取 plainotebooklm.log 末尾错误日志；若桌面端 Live Bridge 在线，同时合并返回渲染层/主进程实时内存日志。",
       inputSchema: { limit: z.number().int().optional().describe("返回末尾条数，默认 50，最大 200") },
     }, async ({ limit = 50 }) => {
-      const fileLines = readTailLines(join(userDataDir, "plainbase.log"), limit);
+      const primaryLog = join(userDataDir, "plainotebooklm.log");
+      const legacyLog = join(userDataDir, "plainbase.log");
+      const fileLines = readTailLines(existsSync(primaryLog) ? primaryLog : legacyLog, limit);
       const bridgeRes = await bridgeRequest(`/logs?limit=${Math.min(Math.max(limit, 1), 200)}`);
       const liveLogs = bridgeRes.data?.logs ?? [];
       const parts = [];
-      parts.push(`=== plainbase.log (${fileLines.length} 行) ===`);
+      parts.push(`=== plainotebooklm.log (${fileLines.length} 行) ===`);
       parts.push(fileLines.length ? fileLines.join("\n") : "(暂无落盘错误日志)");
       parts.push(`\n=== 桌面端 Live Logs (${bridgeRes.offline ? "桌面端未运行" : `${liveLogs.length} 条`}) ===`);
       parts.push(liveLogs.length ? liveLogs.map((l) => `[${l.ts}] [${l.level}/${l.source}] ${l.message}`).join("\n") : "(无)");
@@ -301,7 +303,7 @@ async function serveMcp(kb, deps, tools, { admin = false } = {}) {
 
     // ---- Level B：桌面端 Live Bridge 实时接管 ----
     server.registerTool("desktop_status", {
-      description: "[admin/live] 读取正在运行的 Plainbase 桌面端实时状态（当前笔记本、UI 勾选、模式徽标、抽屉、报错与活跃流式请求）。",
+      description: "[admin/live] 读取正在运行的 PlainotebookLM 桌面端实时状态（当前笔记本、UI 勾选、模式徽标、抽屉、报错与活跃流式请求）。",
       inputSchema: {},
     }, async () => {
       const res = await bridgeRequest("/status");
@@ -310,7 +312,7 @@ async function serveMcp(kb, deps, tools, { admin = false } = {}) {
     });
 
     server.registerTool("desktop_logs", {
-      description: "[admin/live] 读取正在运行的 Plainbase 桌面端内存日志（含渲染层 console warning/error 与主进程错误）。",
+      description: "[admin/live] 读取正在运行的 PlainotebookLM 桌面端内存日志（含渲染层 console warning/error 与主进程错误）。",
       inputSchema: { limit: z.number().int().optional().describe("末尾条数，默认 50，最大 200") },
     }, async ({ limit = 50 }) => {
       const res = await bridgeRequest(`/logs?limit=${Math.min(Math.max(limit, 1), 200)}`);
@@ -323,7 +325,7 @@ async function serveMcp(kb, deps, tools, { admin = false } = {}) {
     });
 
     server.registerTool("desktop_action", {
-      description: "[admin/live] 向正在运行的 Plainbase 桌面端发送实时控制动作。",
+      description: "[admin/live] 向正在运行的 PlainotebookLM 桌面端发送实时控制动作。",
       inputSchema: {
         action: z.enum(["refresh", "scan", "new_chat", "switch_conversation", "ask", "abort", "close_drawer", "get_ui_state"]),
         conversation_id: z.number().int().optional().describe("switch_conversation 时必填"),

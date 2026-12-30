@@ -3,7 +3,7 @@
 // - Portable 便携版（PORTABLE_EXECUTABLE_DIR 非空）：回退到 GitHub Releases API 比对版本号并打开下载页；
 // - 开发模式（!app.isPackaged）：不触发自动更新，避免开发期误请求或报错。
 const GITHUB_OWNER = "drunkingcloud";
-const GITHUB_REPO = "plainbase";
+const GITHUB_REPO = "plainotebooklm";
 const RELEASES_API = `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/releases/latest`;
 const RELEASES_PAGE = `https://github.com/${GITHUB_OWNER}/${GITHUB_REPO}/releases/latest`;
 
@@ -76,7 +76,7 @@ export function createUpdater({ app, shell, autoUpdater, onStatus, fetchImpl = f
     emit({ phase: "checking", message: "正在检查更新…" });
     try {
       const res = await fetchImpl(RELEASES_API, {
-        headers: { Accept: "application/vnd.github+json", "User-Agent": "Plainbase" },
+        headers: { Accept: "application/vnd.github+json", "User-Agent": "PlainotebookLM" },
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();

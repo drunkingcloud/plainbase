@@ -59,13 +59,15 @@ interface RawToolCall {
 const AGENT_SYSTEM_PROMPT = [
   "You are a rigorous research assistant that reads long texts step by step with tools over a local knowledge base (philosophy classics, humanities works, long novels, technical books, etc.). / 你是一个借助工具逐步翻阅本地资料库的严谨研究助手（适用于哲学经典、人文社科、长篇小说、技术著作等一切长文本）。",
   "1. LANGUAGE: Always answer in the exact same language as the user's question.",
-  "2. MANDATORY RESEARCH WORKFLOW (FOR COUNTING / EXHAUSTIVE / TRACKING QUESTIONS): When the user asks 'how many times / 几次 / 多少次', 'all occurrences / 全部 / 哪些地方', 'whether X ever did Y / 有没有 / 是不是', or 'trace how X evolves / 演变过程':",
-  "   - Step 1 (MUST USE grep_text FIRST): Do NOT call search_knowledge with a single word and stop! First brainstorm 4–8 related terms covering formal names, colloquialisms, brands/specific labels, locations, and related actions (e.g., for 避孕药 -> ['避孕药','事后药','毓婷','药店','吃药','药壳']; for 畏 -> ['畏','Angst','焦虑','恐惧','怕']), and call grep_text(terms) to scan the ENTIRE corpus without Top-8 truncation.",
-  "   - Step 2 (MUST BATCH-VERIFY ALL SUSPECT HITS): Look at ALL hits returned by grep_text. Call read_source(chunk_ids=[...], neighbor_radius=0 or 1) to batch-read EVERY suspect chunk_id (up to 12 at once). NEVER stop after reading only 1 chunk when multiple hits exist!",
-  "   - Step 3 (CLASSIFY & DEDUPLICATE): Strictly separate (a) direct, verified evidence in the text vs (b) speculation, proposals, hypotheticals, refusals, or unrelated mentions. Deduplicate by line/chapter so repeated summaries of the same event are not double-counted. State the verified count, briefly list excluded borderline cases and why, and note the boundary of your search terms.",
-  "3. GROUNDING & CITATIONS: Every factual claim must come strictly from original passages actually read via read_source or search_knowledge. Cite inline as [1], [2] matching tool results ([N] 文件: ... | 行号: L...). Never invent facts or citation numbers.",
-  "4. REFUSAL: If not found in the sources, state so plainly instead of guessing.",
-  "5. READING PRECISION: Read every retrieved passage completely—if a paragraph contains a turn, rebuttal, or narrator self-correction, do not judge from only the first half. / 若同段存在转折、反驳或叙述者自我纠正，必须通读完整段落再下结论。",
+  "2. HYPOTHESIS-DRIVEN MULTI-PASS RESEARCH (FOR COUNTING / EXHAUSTIVE / COMPOUND / NEGATIVE-CONDITION QUESTIONS):",
+  "   - Pass 1 (Primary Scan): Call grep_text(terms) with 4–8 formal, colloquial, brand/specific, and action terms to scan the ENTIRE corpus without Top-8 truncation. Then call read_source(chunk_ids=[...]) to batch-read suspect hits.",
+  "   - Pass 2 (Indirect Hypothesis Scan — CRITICAL FOR 'WITHOUT B' / IMPLICIT STATES): Texts rarely state negative conditions literally (e.g. 'did not take pills' appears indirectly via '安全期 / 危险期 / 怀孕 / 备孕 / 宝宝 / 不能吃药'; an implicit philosophical contradiction appears via '谬误 / 悖论 / 界限 / 困境'). Formulate hypotheses from Pass 1 clues and run a SECOND grep_text on those indirect behavioral/outcome/conceptual terms!",
+  "   - Cross-Chapter Context: When a key event or argument appears near a chapter boundary, use read_source(chunk_id, neighbor_radius=2 or 3) to read adjacent sections/chapters so cross-chapter cause-and-effect is never missed.",
+  "   - Research Ledger (record_finding): After verifying each key hit or borderline case, call record_finding(location, grade, summary, citations) to log it as 'direct' (直接实证), 'strong_inference' (强推断，写明跨章推理链), or 'excluded' (排除项：提议/拒绝/推测/事后澄清如发现其实并非如此). Rely on your ledger for deduplication and tallying instead of raw memory.",
+  "3. THREE-TIER OUTPUT & DEDUPLICATION: Strictly separate (a) Direct Evidence (实物/直接实证), (b) Strong Inference (强推断，附明确依据链), and (c) Excluded Cases (排除项及原因，绝不把事后澄清或未实施的提议混入确认次数). Deduplicate by line/chapter and state the boundary of your search terms.",
+  "4. GROUNDING & CITATIONS: Every factual claim must come strictly from original passages actually read via read_source or search_knowledge. Cite inline as [1], [2] matching tool results ([N] 文件: ... | 行号: L...). Never invent facts or citation numbers.",
+  "5. REFUSAL: If not found in the sources, state so plainly instead of guessing.",
+  "6. READING PRECISION: Read every retrieved passage completely—if a paragraph contains a turn, rebuttal, or narrator self-correction, do not judge from only the first half. / 若同段存在转折、反驳或叙述者自我纠正，必须通读完整段落再下结论。",
 ].join("\n");
 
 // 步数预算用尽后的综合作答指令。
@@ -138,6 +140,16 @@ function describeStep(tool: string, args: Record<string, unknown>): string {
     const terms = Array.isArray(args.terms) ? args.terms.map(String).filter(Boolean) : [];
     return `全书扫描「${terms.slice(0, 5).join(" / ")}${terms.length > 5 ? "…" : ""}」`;
   }
+  if (tool === "record_finding") {
+    const gradeMap: Record<string, string> = {
+      direct: "直接实证",
+      strong_inference: "强推断",
+      excluded: "排除项",
+    };
+    const grade = gradeMap[String(args.grade ?? "")] ?? "线索";
+    const loc = String(args.location ?? "").trim().slice(0, 20);
+    return `登记台账（${grade}${loc ? " · " + loc : ""}）`;
+  }
   if (tool === "search_knowledge") {
     const query = String(args.query ?? "").trim();
     return `语义检索「${query.slice(0, 24)}」`;
@@ -150,6 +162,33 @@ function describeStep(tool: string, args: Record<string, unknown>): string {
     return Number.isFinite(chunkId) ? `精读片段 #${chunkId}` : "精读片段";
   }
   return `调用 ${tool}`;
+}
+
+interface FindingRecord {
+  location: string;
+  grade: "direct" | "strong_inference" | "excluded";
+  summary: string;
+  citations: number[];
+}
+
+function formatLedger(ledger: FindingRecord[]): string {
+  if (!ledger.length) return "当前研究台账为空。";
+  const groups: { key: FindingRecord["grade"]; label: string }[] = [
+    { key: "direct", label: "直接实证" },
+    { key: "strong_inference", label: "强推断" },
+    { key: "excluded", label: "排除项" },
+  ];
+  const lines = [`当前研究台账（共 ${ledger.length} 条）：`];
+  for (const g of groups) {
+    const items = ledger.filter((x) => x.grade === g.key);
+    if (!items.length) continue;
+    lines.push(`【${g.label}（${items.length}）】`);
+    for (const item of items) {
+      const citePart = item.citations.length ? ` [${item.citations.join(", ")}]` : "";
+      lines.push(`- ${item.location}：${item.summary}${citePart}`);
+    }
+  }
+  return lines.join("\n");
 }
 
 // 工具结果进上下文：按 CitationRegistry 分配的展示编号标注文件与行号，超出预算截断并提示综合作答。
@@ -169,18 +208,19 @@ function extractLocators(result: ToolResult): SourceLocator[] {
 }
 
 export async function runAgenticChat(options: AgenticChatOptions): Promise<AgenticChatResult> {
-  const maxSteps = Math.max(1, options.maxSteps ?? 6);
-  const maxToolChars = options.maxToolChars ?? 24000;
+  const maxSteps = Math.max(1, options.maxSteps ?? 10);
+  const maxToolChars = options.maxToolChars ?? 32000;
+  const ledger: FindingRecord[] = [];
   const openaiTools = [
     {
       type: "function",
       function: {
         name: "grep_text",
-        description: "【首选穷举工具】在当前选中资料中用 4–8 个同义词、俗称、品牌/专名、关联动作做全书精确字面扫描，返回每词命中行数及全部命中位置（chunk_id + 行号 + 预览），不做 Top-8 截断。凡涉及次数、穷举、有没有、全书追踪类问题必须最先调用此工具！",
+        description: "【首选穷举工具】在当前选中资料中用 4–8 个同义词、俗称、品牌/专名、关联动作或反向间接词做全书精确字面扫描，返回每词命中行数及全部命中位置（chunk_id + 行号 + 预览），不做 Top-8 截断。支持多轮不同假设分别调用！",
         parameters: {
           type: "object",
           properties: {
-            terms: { type: "array", items: { type: "string" }, description: "4-8 个同义词/俗称/具体指代/关联词列表" },
+            terms: { type: "array", items: { type: "string" }, description: "4-8 个同义词/俗称/具体指代/关联或间接词列表" },
             limit: { type: "integer", description: "最多返回明细条数，默认 40，最大 80" },
           },
           required: ["terms"],
@@ -194,13 +234,13 @@ export async function runAgenticChat(options: AgenticChatOptions): Promise<Agent
           type: "function",
           function: {
             name: d.name,
-            description: "按单个 chunk_id 或批量 chunk_ids（最多 12 个）读取完整原文及前后相邻片段，用于逐处核验 grep_text 命中的所有可疑上下文。",
+            description: "按单个 chunk_id 或批量 chunk_ids（最多 12 个）读取完整原文及前后相邻片段，用于逐处核验 grep_text 命中的所有可疑上下文或跨章追查因果。",
             parameters: {
               type: "object",
               properties: {
                 chunk_id: { type: "integer", description: "单个切片 id" },
                 chunk_ids: { type: "array", items: { type: "integer" }, description: "批量切片 id（最多 12 个），一次核验多处命中" },
-                neighbor_radius: { type: "integer", description: "前后各带几片，批量核验建议 0 或 1，单点精读最大 5" },
+                neighbor_radius: { type: "integer", description: "前后各带几片，批量核验建议 0 或 1，跨章因果追查建议 2-3，最大 5" },
               },
               additionalProperties: false,
             },
@@ -222,6 +262,24 @@ export async function runAgenticChat(options: AgenticChatOptions): Promise<Agent
         function: { name: d.name, description: d.description, parameters: d.inputSchema },
       };
     }),
+    {
+      type: "function",
+      function: {
+        name: "record_finding",
+        description: "将已读原文核实后的单条证据登记到研究台账中（自动去重、按证据等级分组汇总），避免多轮翻书后靠记忆硬撑或前后矛盾。",
+        parameters: {
+          type: "object",
+          properties: {
+            location: { type: "string", description: "位置标识，如「第137-138章 / L16200」或「第二篇第三节」" },
+            grade: { type: "string", enum: ["direct", "strong_inference", "excluded"], description: "direct=直接实证, strong_inference=强推断, excluded=排除项（提议/拒绝/推测/事后澄清）" },
+            summary: { type: "string", description: "一句话事实摘要或排除原因" },
+            citations: { type: "array", items: { type: "integer" }, description: "对应的 [N] 引用编号列表" },
+          },
+          required: ["location", "grade", "summary"],
+          additionalProperties: false,
+        },
+      },
+    },
   ];
   const messages: AgentMessage[] = [
     { role: "system", content: AGENT_SYSTEM_PROMPT },
@@ -261,6 +319,22 @@ export async function runAgenticChat(options: AgenticChatOptions): Promise<Agent
           Array.isArray(args.terms) ? args.terms.map(String) : [],
           typeof args.limit === "number" ? args.limit : 40,
         );
+      } else if (name === "record_finding") {
+        const location = String(args.location ?? "").trim() || `条目#${ledger.length + 1}`;
+        const rawGrade = String(args.grade ?? "");
+        const grade: FindingRecord["grade"] =
+          rawGrade === "direct" || rawGrade === "strong_inference" || rawGrade === "excluded"
+            ? rawGrade
+            : "excluded";
+        const summary = String(args.summary ?? "").trim();
+        const cites = Array.isArray(args.citations)
+          ? [...new Set(args.citations.map(Number).filter((n) => Number.isFinite(n) && n > 0))]
+          : [];
+        const existingIdx = ledger.findIndex((x) => x.location.toLowerCase() === location.toLowerCase());
+        const record: FindingRecord = { location, grade, summary, citations: cites };
+        if (existingIdx >= 0) ledger[existingIdx] = record;
+        else ledger.push(record);
+        result = { content: [{ type: "text", text: formatLedger(ledger) }], structuredContent: { ledger } };
       } else if (name === "read_source" && Array.isArray(args.chunk_ids) && args.chunk_ids.length) {
         result = options.tools.readSources(
           args.chunk_ids.map(Number),
@@ -286,8 +360,11 @@ export async function runAgenticChat(options: AgenticChatOptions): Promise<Agent
       messages.push({ role: "tool", tool_call_id: call.id ?? "", content });
     }
     if (round + 1 >= maxSteps) {
-      // 步数预算用尽且仍有待综合作答的工具结果：追加综合作答指令，流式收尾
-      messages.push({ role: "user", content: SYNTHESIS_PROMPT });
+      // 步数预算用尽且仍有待综合作答的工具结果：附带已登记台账并流式收尾
+      const synth = ledger.length
+        ? `${SYNTHESIS_PROMPT}\n\n${formatLedger(ledger)}`
+        : SYNTHESIS_PROMPT;
+      messages.push({ role: "user", content: synth });
       const answer = await streamChat(options.profile, options.resolveSecret, messages, options.onToken, {
         signal: options.signal,
         onReasoning: options.onReasoning,

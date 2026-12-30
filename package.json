@@ -2,7 +2,7 @@
   "engines": {
     "node": ">=24"
   },
-  "name": "plainbase",
+  "name": "plainotebooklm",
   "private": true,
   "scripts": {
     "spike": "node apps/cli/scripts/spike/run-all.mjs"

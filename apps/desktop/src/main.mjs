@@ -72,7 +72,7 @@ const secretStore = createSecretStore({ keyringEntry: loadKeyringEntry(), safeSt
 let legacyKeyEncrypted = "";
 
 function configPath() { return join(app.getPath("userData"), "config.json"); }
-function logPath() { return join(app.getPath("userData"), "plainbase.log"); }
+function logPath() { return join(app.getPath("userData"), "plainotebooklm.log"); }
 // 错误落盘：界面只显示摘要，完整堆栈进日志，用户可把日志发给开发者排查。
 function logError(context, err) {
   const detail = err?.stack ?? err;
@@ -620,8 +620,8 @@ function registerIpc() {
           onReasoning,
           onStep: (step) => event.sender.send("chat:step", { requestId, step }),
           signal: controller.signal,
-          maxSteps: 6,
-          maxToolChars: 24000,
+          maxSteps: 10,
+          maxToolChars: 32000,
           fallbackSearch: () => hybridSearch(deps, scope, question, { topK: 8, neighborRadius: 1 }),
         });
         answer = result.answer;
@@ -713,7 +713,7 @@ app.whenReady().then(() => {
       updater.check({ silent: true });
     });
   }
-  const bridgePort = Number(process.env.PLAINBASE_BRIDGE_PORT ?? 18769) || 18769;
+  const bridgePort = Number(process.env.PLAINOTEBOOKLM_BRIDGE_PORT ?? process.env.PLAINBASE_BRIDGE_PORT ?? 18769) || 18769;
   bridge = createLiveBridge({
     userDataDir: app.getPath("userData"),
     port: bridgePort,

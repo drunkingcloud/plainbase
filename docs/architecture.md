@@ -1,4 +1,4 @@
-# Plainbase 架构
+# PlainotebookLM 架构
 
 ## 一库三入口
 

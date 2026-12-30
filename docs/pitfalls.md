@@ -89,7 +89,7 @@
 ## 15. `notebookId` 改路径哈希后撞上旧 `notebooks.name` UNIQUE 约束（2026-12-30，Windows 真机 Live Bridge 首测）
 
 - 以为：将 `notebookId()` 从目录名改为规范化路径 SHA-256 前 12 位即可防止同名目录撞库。
-- 实测：旧 `kb.db` 中已有 `id = "test", name = "test", root_path = "E:\\Workspace\\Projects\\Plainbase\\test"`，新版再次选择该目录时按新哈希插入同 `name` 记录，触发 `UNIQUE constraint failed: notebooks.name`。
+- 实测：旧 `kb.db` 中已有 `id = "test", name = "test", root_path = "E:\\Workspace\\Projects\\PlainotebookLM\\test"`，新版再次选择该目录时按新哈希插入同 `name` 记录，触发 `UNIQUE constraint failed: notebooks.name`。
 - 对策：`db.ts` 新增 `findNotebookIdByRootPath()`，桌面端 `notebookId()` 优先复用同路径旧 `id`（保留历史切片/对话/引用）；`upsertNotebook()` 对不同 `id` 的重名情况自动追加后缀，避免不同路径同名目录再次撞约束。
 
 ## 16. 增量扫描只看 SHA-256 跳过，缺向量/换模型后永远补不上（2026-12-30，Windows 真机复测）

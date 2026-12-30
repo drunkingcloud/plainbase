@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Plainbase CLI: scan/search/--mcp (official MCP SDK)",
+  "description": "PlainotebookLM CLI: scan/search/--mcp (official MCP SDK)",
   "bin": {
     "kb": "src/kb.mjs"
   },

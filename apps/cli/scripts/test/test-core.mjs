@@ -396,7 +396,7 @@ assert.equal(normalMock.requests.length, 3);
 assert.ok(Array.isArray(normalMock.requests[0].body.tools), "带工具请求应包含 tools 数组");
 assert.equal(normalMock.requests[0].body.tools[0].type, "function");
 assert.equal(normalMock.requests[0].body.stream, false);
-assert.equal(normalMock.requests[0].body.tools.length, 5, "应注册全部 5 个内置翻书工具（含 grep_text）");
+assert.equal(normalMock.requests[0].body.tools.length, 6, "应注册全部 6 个内置翻书工具（含 grep_text 与 record_finding）");
 for (const tool of normalMock.requests[0].body.tools) {
   assert.ok(!("scope" in (tool.function.parameters?.properties ?? {})), `${tool.function.name} 参数不得包含 scope`);
 }
@@ -659,6 +659,48 @@ const gFile = grepKb.listFiles({ notebookId: "g1" })[0];
 grepKb.replaceSectionSummaries(gFile.id, [{ sectionIndex: 0, heading: "", startChunkId: hitIds[0], startLine: 1, endLine: 5, chunkCount: 1, summary: "旧导览" }]);
 assert.equal(grepKb.updateSectionSummary({ notebookId: "g1" }, gFile.id, 0, "人工修正后的导览"), true);
 assert.equal(grepKb.listSectionSummaries({ notebookId: "g1" }, gFile.id)[0].summary, "人工修正后的导览");
+
+// record_finding 研究台账登记与去重分级验证
+let ledgerTurn = 0;
+const ledgerMock = await startMockServer((req, res) => {
+  ledgerTurn += 1;
+  res.writeHead(200, { "content-type": "application/json" });
+  if (ledgerTurn === 1) {
+    res.end(JSON.stringify({
+      choices: [{
+        message: {
+          content: "",
+          tool_calls: [{
+            id: "l1",
+            type: "function",
+            function: {
+              name: "record_finding",
+              arguments: JSON.stringify({ location: "第138章", grade: "strong_inference", summary: "数安全期证实未服药", citations: [1] }),
+            },
+          }],
+        },
+      }],
+    }));
+    return;
+  }
+  res.end(JSON.stringify({ choices: [{ message: { content: "台账已登记完成。" } }] }));
+});
+const ledgerSteps = [];
+const ledgerRes = await runAgenticChat({
+  profile: { baseUrl: ledgerMock.baseUrl, model: "mock-model" },
+  resolveSecret: async () => undefined,
+  tools: gTools,
+  question: "测试台账",
+  citations: new CitationRegistry(),
+  onToken: () => {},
+  onStep: (s) => ledgerSteps.push(s),
+  fallbackSearch: async () => [],
+});
+await ledgerMock.close();
+assert.equal(ledgerRes.mode, "agentic");
+assert.ok(ledgerSteps.some((s) => s.tool === "record_finding" && s.summary.includes("强推断")));
+const ledgerToolMsg = ledgerMock.requests[1].body.messages.find((m) => m.role === "tool")?.content ?? "";
+assert.ok(ledgerToolMsg.includes("【强推断（1）】") && ledgerToolMsg.includes("第138章"));
 grepKb.close();
 
 console.log("全部测试通过: FTS5 / 同意门禁 / .kbignore / GBK / 增量 / chunker 行号 / 4 工具 / scope 隔离 / 双模式路由 / 全文拼装 / 对话持久化 / 回归用例 / 位置分桶 / 虚拟锚点 / agent 多轮与降级");
