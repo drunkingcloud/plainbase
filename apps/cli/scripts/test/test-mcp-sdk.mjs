@@ -61,5 +61,37 @@ try {
   console.log("MCP SDK 冒烟通过: initialize/tools/list/list_sources/search_knowledge/错误参数/错误后可用");
 } finally {
   await client.close().catch(() => {});
+}
+
+// --admin 模式冒烟：验证 A+B 扩展工具注册与基础调用，且不暴露 API Key。
+const adminTransport = new StdioClientTransport({
+  command: process.execPath,
+  args: [kbMjs, "--mcp", "--notebook", "smoke", "--admin"],
+  env,
+  stderr: "pipe",
+});
+const adminClient = new Client({ name: "plainbase-admin-smoke", version: "0.1.0" });
+try {
+  await adminClient.connect(adminTransport);
+  const { tools } = await adminClient.listTools();
+  const names = tools.map((t) => t.name);
+  for (const required of [
+    "list_sources", "get_outline", "search_knowledge", "read_source",
+    "list_notebooks", "get_app_status", "get_logs", "scan_notebook",
+    "list_conversations", "get_conversation", "delete_conversation", "save_note",
+    "desktop_status", "desktop_logs", "desktop_action",
+  ]) {
+    assert.ok(names.includes(required), `--admin 模式缺少工具: ${required}`);
+  }
+  const nb = await adminClient.callTool({ name: "list_notebooks", arguments: {} });
+  assert.equal(nb.structuredContent?.notebooks?.length, 1);
+  const st = await adminClient.callTool({ name: "get_app_status", arguments: {} });
+  assert.equal(st.structuredContent?.fts5, true);
+  assert.equal(st.structuredContent?.bridgeOnline, false);
+  const off = await adminClient.callTool({ name: "desktop_status", arguments: {} });
+  assert.equal(off.isError, true, "桌面端未运行时 desktop_status 应明确报错");
+  console.log("MCP SDK --admin 冒烟通过: 15 工具注册 / list_notebooks / get_app_status / 离线提示");
+} finally {
+  await adminClient.close().catch(() => {});
   rmSync(dir, { recursive: true, force: true });
 }

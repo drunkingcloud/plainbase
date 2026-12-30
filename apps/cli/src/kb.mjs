@@ -4,12 +4,15 @@
 //   KB_DB=./kb.db
 //   KB_EMBED_BASE_URL=https://api.siliconflow.cn/v1  KB_EMBED_MODEL=Qwen/Qwen3-Embedding-0.6B
 //   KB_RERANK_MODEL=Qwen/Qwen3-Reranker-0.6B         KB_API_KEY_ENV=SILICONFLOW_API_KEY
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import {
   KnowledgeBase, scanNotebook, KnowledgeTools,
-  createEmbedder, createReranker, hybridSearch,
+  createEmbedder, createReranker, hybridSearch, saveAnswerAsNote,
 } from "../../../packages/core/src/index.ts";
 
 const args = process.argv.slice(2);
@@ -19,8 +22,78 @@ const flag = (name, fallback) => {
 };
 
 const dbPath = process.env.KB_DB ?? "./kb.db";
+const userDataDir = process.env.PLAINBASE_USER_DATA ?? (dbPath === ":memory:" ? process.cwd() : dirname(resolve(dbPath)));
 const notebookName = flag("--notebook", "default");
 const notebookId = notebookName;
+const adminMode = args.includes("--admin");
+
+function desktopNotebookId(rootPath) {
+  return createHash("sha256").update(resolve(rootPath).toLowerCase()).digest("hex").slice(0, 12);
+}
+
+function readBridgeInfo() {
+  const bridgeFile = join(userDataDir, "bridge.json");
+  if (!existsSync(bridgeFile)) return null;
+  try {
+    return JSON.parse(readFileSync(bridgeFile, "utf-8"));
+  } catch {
+    return null;
+  }
+}
+
+async function bridgeRequest(path, options = {}) {
+  const info = readBridgeInfo();
+  if (!info?.port || !info?.token) {
+    return { offline: true, error: `桌面端未运行或未开启 Live Bridge（未找到 ${join(userDataDir, "bridge.json")}）` };
+  }
+  try {
+    const resp = await fetch(`http://127.0.0.1:${info.port}${path}`, {
+      ...options,
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${info.token}`,
+        ...(options.headers ?? {}),
+      },
+      signal: AbortSignal.timeout(10000),
+    });
+    const data = await resp.json();
+    if (!resp.ok) return { offline: false, error: data?.error ?? `HTTP ${resp.status}`, status: resp.status };
+    return { offline: false, data };
+  } catch (err) {
+    return { offline: true, error: `无法连接桌面端 Live Bridge (127.0.0.1:${info.port}): ${err?.message ?? err}` };
+  }
+}
+
+function readTailLines(filePath, limit = 50) {
+  if (!existsSync(filePath)) return [];
+  const raw = readFileSync(filePath, "utf-8");
+  const lines = raw.split(/\r?\n/).filter((l) => l.length > 0);
+  return lines.slice(-Math.min(Math.max(limit, 1), 200));
+}
+
+function readSanitizedConfig() {
+  const cfgPath = join(userDataDir, "config.json");
+  if (!existsSync(cfgPath)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(cfgPath, "utf-8"));
+    const cfg = { ...(parsed?.config ?? {}) };
+    delete cfg.apiKey;
+    return {
+      config: cfg,
+      hasLegacyEncryptedKey: Boolean(parsed?.keyEncrypted),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function toolOk(text, structured = {}) {
+  return { content: [{ type: "text", text }], structuredContent: structured };
+}
+
+function toolErr(text, structured = {}) {
+  return { content: [{ type: "text", text }], structuredContent: structured, isError: true };
+}
 
 function modelDeps(kb) {
   const baseUrl = process.env.KB_EMBED_BASE_URL;
@@ -69,18 +142,19 @@ async function main() {
     }
     if (!hits.length) console.log("未找到相关片段。");
   } else if (args.includes("--mcp")) {
-    await serveMcp(new KnowledgeTools(deps, scope)); // 传输关闭后才返回
+    await serveMcp(kb, deps, new KnowledgeTools(deps, scope), { admin: adminMode }); // 传输关闭后才返回
   } else {
-    console.log("用法:\n  kb scan <目录> --notebook <名称> [--allow-cloud]\n  kb search <问题> --notebook <名称>\n  kb --mcp --notebook <名称>");
+    console.log("用法:\n  kb scan <目录> --notebook <名称> [--allow-cloud]\n  kb search <问题> --notebook <名称>\n  kb --mcp --notebook <名称> [--admin]");
   }
   kb.close();
 }
 
 // MCP stdio 服务：传输层用官方 SDK（握手/版本协商/校验/错误格式由 SDK 负责），
-// 工具逻辑在 core 的 KnowledgeTools，scope 构造时锁死，参数不接受 scope。
-async function serveMcp(tools) {
-  const server = new McpServer({ name: "plainbase", version: "0.1.0" });
-  const run = (name) => async (args) => tools.call(name, args ?? {});
+// 默认仅暴露 4 个只读检索工具（scope 构造时锁死，参数不接受 scope）；
+// 显式传入 --admin 时额外注册运维管理与桌面端 Live Bridge 控制工具。
+async function serveMcp(kb, deps, tools, { admin = false } = {}) {
+  const server = new McpServer({ name: "plainbase", version: "0.2.0" });
+  const run = (name) => async (toolArgs) => tools.call(name, toolArgs ?? {});
   server.registerTool("list_sources", {
     description: "列出当前知识库中可检索的来源文件（相对路径、字符数、是否 AI 笔记、摘要）。",
     inputSchema: {},
@@ -103,6 +177,169 @@ async function serveMcp(tools) {
       neighbor_radius: z.number().int().optional().describe("前后各带几片，默认 1，最大 3"),
     },
   }, run("read_source"));
+
+  if (admin) {
+    // ---- Level A：数据库与运维接管 ----
+    server.registerTool("list_notebooks", {
+      description: "[admin] 列出 SQLite 中所有笔记本（含真实 notebook_id、路径、文件/切片/向量数量与云端同意状态）。",
+      inputSchema: {},
+    }, async () => {
+      const notebooks = kb.listNotebooks();
+      const text = notebooks.map((n) =>
+        `[${n.id}] ${n.name} (${n.rootPath}) · ${n.fileCount} 文件 / ${n.chunkCount} 切片 / ${n.embeddingCount} 向量 · 云端同意=${n.cloudIndexingConsent}`,
+      ).join("\n") || "暂无笔记本记录。";
+      return toolOk(text, { notebooks });
+    });
+
+    server.registerTool("get_app_status", {
+      description: "[admin] 查看 Plainbase 当前状态：数据库路径、FTS5、各表统计、脱敏 config.json 以及桌面端 Live Bridge 是否在线。",
+      inputSchema: {},
+    }, async () => {
+      const stats = kb.getStats();
+      const configInfo = readSanitizedConfig();
+      const bridgeRes = await bridgeRequest("/status");
+      const status = {
+        dbPath: resolve(dbPath),
+        userDataDir,
+        defaultNotebookId: notebookId,
+        fts5: kb.assertFts5(),
+        stats,
+        config: configInfo?.config ?? null,
+        hasLegacyEncryptedKey: configInfo?.hasLegacyEncryptedKey ?? false,
+        logFileExists: existsSync(join(userDataDir, "plainbase.log")),
+        bridgeOnline: !bridgeRes.offline && !bridgeRes.error,
+        bridge: bridgeRes.data ?? { error: bridgeRes.error },
+      };
+      return toolOk(JSON.stringify(status, null, 2), status);
+    });
+
+    server.registerTool("get_logs", {
+      description: "[admin] 读取 plainbase.log 末尾错误日志；若桌面端 Live Bridge 在线，同时合并返回渲染层/主进程实时内存日志。",
+      inputSchema: { limit: z.number().int().optional().describe("返回末尾条数，默认 50，最大 200") },
+    }, async ({ limit = 50 }) => {
+      const fileLines = readTailLines(join(userDataDir, "plainbase.log"), limit);
+      const bridgeRes = await bridgeRequest(`/logs?limit=${Math.min(Math.max(limit, 1), 200)}`);
+      const liveLogs = bridgeRes.data?.logs ?? [];
+      const parts = [];
+      parts.push(`=== plainbase.log (${fileLines.length} 行) ===`);
+      parts.push(fileLines.length ? fileLines.join("\n") : "(暂无落盘错误日志)");
+      parts.push(`\n=== 桌面端 Live Logs (${bridgeRes.offline ? "桌面端未运行" : `${liveLogs.length} 条`}) ===`);
+      parts.push(liveLogs.length ? liveLogs.map((l) => `[${l.ts}] [${l.level}/${l.source}] ${l.message}`).join("\n") : "(无)");
+      return toolOk(parts.join("\n"), { fileLines, liveLogs, bridgeOnline: !bridgeRes.offline });
+    });
+
+    server.registerTool("scan_notebook", {
+      description: "[admin] 扫描并增量索引指定目录（默认使用当前笔记本路径）。云端 embedding 仍遵守笔记本同意门禁。",
+      inputSchema: {
+        root_path: z.string().optional().describe("待扫描目录绝对路径；省略则使用已有记录或 config.json 中的目录"),
+        notebook_id: z.string().optional().describe("目标 notebook_id；省略则按路径哈希或默认 notebook_id"),
+        allow_cloud: z.boolean().optional().describe("是否显式设置云端索引同意"),
+      },
+    }, async ({ root_path, notebook_id, allow_cloud }) => {
+      const targetRoot = root_path ?? readSanitizedConfig()?.config?.notebookPath;
+      if (!targetRoot) return toolErr("缺少 root_path，且 config.json 中无 notebookPath。");
+      const targetId = notebook_id ?? desktopNotebookId(targetRoot);
+      const name = targetRoot.split(/[\\/]/).filter(Boolean).pop() ?? targetId;
+      kb.upsertNotebook(targetId, name, targetRoot);
+      if (typeof allow_cloud === "boolean") kb.setCloudIndexingConsent(targetId, allow_cloud);
+      const result = await scanNotebook({
+        kb,
+        notebookId: targetId,
+        rootPath: targetRoot,
+        embed: deps.embed,
+        embeddingProfileId: deps.embeddingProfileId,
+        embeddingIsLocal: deps.isLocal,
+      });
+      await bridgeRequest("/action", { method: "POST", body: JSON.stringify({ action: "refresh" }) });
+      return toolOk(JSON.stringify({ notebookId: targetId, ...result }, null, 2), { notebookId: targetId, ...result });
+    });
+
+    server.registerTool("list_conversations", {
+      description: "[admin] 列出指定笔记本的历史对话。",
+      inputSchema: { notebook_id: z.string().optional() },
+    }, async ({ notebook_id }) => {
+      const targetId = notebook_id ?? kb.listNotebooks()[0]?.id ?? notebookId;
+      const conversations = kb.listConversations(targetId);
+      const text = conversations.map((c) => `[id=${c.id}] ${c.title || "(无标题)"} (${c.messageCount} 条消息)`).join("\n") || "暂无对话。";
+      return toolOk(text, { notebookId: targetId, conversations });
+    });
+
+    server.registerTool("get_conversation", {
+      description: "[admin] 读取指定对话的完整消息与引用快照。",
+      inputSchema: { conversation_id: z.number().int() },
+    }, async ({ conversation_id }) => {
+      const conv = kb.getConversation(conversation_id);
+      if (!conv) return toolErr(`对话 ${conversation_id} 不存在。`);
+      return toolOk(JSON.stringify(conv, null, 2), { conversation: conv });
+    });
+
+    server.registerTool("delete_conversation", {
+      description: "[admin] 删除指定对话及其消息和引用快照。",
+      inputSchema: { conversation_id: z.number().int() },
+    }, async ({ conversation_id }) => {
+      const deleted = kb.deleteConversation(conversation_id);
+      if (!deleted) return toolErr(`对话 ${conversation_id} 不存在。`);
+      await bridgeRequest("/action", { method: "POST", body: JSON.stringify({ action: "refresh" }) });
+      return toolOk(`已删除对话 ${conversation_id}。`, { deleted: true, conversationId: conversation_id });
+    });
+
+    server.registerTool("save_note", {
+      description: "[admin] 将问答保存为 notes/ 下的 AI 笔记（自动标记 is_ai_note=1，默认不勾选参与检索）。",
+      inputSchema: {
+        question: z.string(),
+        answer: z.string(),
+        notebook_id: z.string().optional(),
+      },
+    }, async ({ question, answer, notebook_id }) => {
+      const notebooks = kb.listNotebooks();
+      const target = notebook_id ? notebooks.find((n) => n.id === notebook_id) : notebooks[0];
+      if (!target) return toolErr("未找到目标笔记本，请先扫描或传入有效的 notebook_id。");
+      const note = await saveAnswerAsNote(kb, target.id, target.rootPath, question, answer, []);
+      await bridgeRequest("/action", { method: "POST", body: JSON.stringify({ action: "refresh" }) });
+      return toolOk(`已保存为 ${note.relPath}（is_ai_note=1，默认不勾选）`, { note });
+    });
+
+    // ---- Level B：桌面端 Live Bridge 实时接管 ----
+    server.registerTool("desktop_status", {
+      description: "[admin/live] 读取正在运行的 Plainbase 桌面端实时状态（当前笔记本、UI 勾选、模式徽标、抽屉、报错与活跃流式请求）。",
+      inputSchema: {},
+    }, async () => {
+      const res = await bridgeRequest("/status");
+      if (res.offline || res.error) return toolErr(res.error ?? "桌面端未运行", { offline: true });
+      return toolOk(JSON.stringify(res.data, null, 2), res.data);
+    });
+
+    server.registerTool("desktop_logs", {
+      description: "[admin/live] 读取正在运行的 Plainbase 桌面端内存日志（含渲染层 console warning/error 与主进程错误）。",
+      inputSchema: { limit: z.number().int().optional().describe("末尾条数，默认 50，最大 200") },
+    }, async ({ limit = 50 }) => {
+      const res = await bridgeRequest(`/logs?limit=${Math.min(Math.max(limit, 1), 200)}`);
+      if (res.offline || res.error) return toolErr(res.error ?? "桌面端未运行", { offline: true });
+      const logs = res.data?.logs ?? [];
+      const text = logs.length
+        ? logs.map((l) => `[${l.ts}] [${l.level}/${l.source}] ${l.message}`).join("\n")
+        : "(桌面端当前无 warning/error 日志)";
+      return toolOk(text, { logs });
+    });
+
+    server.registerTool("desktop_action", {
+      description: "[admin/live] 向正在运行的 Plainbase 桌面端发送实时控制动作。",
+      inputSchema: {
+        action: z.enum(["refresh", "scan", "new_chat", "switch_conversation", "ask", "abort", "close_drawer", "get_ui_state"]),
+        conversation_id: z.number().int().optional().describe("switch_conversation 时必填"),
+        question: z.string().optional().describe("ask 时必填"),
+        request_id: z.string().optional().describe("abort 时可选"),
+      },
+    }, async ({ action, conversation_id, question, request_id }) => {
+      const res = await bridgeRequest("/action", {
+        method: "POST",
+        body: JSON.stringify({ action, conversation_id, question, requestId: request_id }),
+      });
+      if (res.offline || res.error) return toolErr(res.error ?? "桌面端未运行", { offline: true });
+      return toolOk(JSON.stringify(res.data, null, 2), res.data);
+    });
+  }
+
   const transport = new StdioServerTransport();
   await server.connect(transport);
   await new Promise((resolve) => { transport.onclose = resolve; });

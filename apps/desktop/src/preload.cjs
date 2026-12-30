@@ -35,4 +35,6 @@ contextBridge.exposeInMainWorld("kb", {
   installUpdate: () => ipcRenderer.invoke("update:install"),
   openReleases: () => ipcRenderer.invoke("update:open"),
   onUpdateStatus: (cb) => ipcRenderer.on("update:status", (_e, state) => cb(state)),
+  onBridgeCommand: (cb) => ipcRenderer.on("bridge:command", (_e, cmd) => cb(cmd)),
+  replyBridgeResult: (callId, result, error) => ipcRenderer.send("bridge:reply", { callId, result, error }),
 });
