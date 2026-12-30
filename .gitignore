@@ -8,3 +8,7 @@ __pycache__/
 # 版权文本与测试语料不入库
 output/epub-test/corpus/
 output/epub-test/kb.db
+
+# 打包产物
+apps/desktop/release/
+apps/desktop/build/icon.png

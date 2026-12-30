@@ -6,9 +6,68 @@
   "main": "src/main.mjs",
   "scripts": {
     "start": "electron .",
-    "check-runtime": "electron --version"
+    "check-runtime": "electron --version",
+    "test:secret-store": "node scripts/test-secret-store.mjs",
+    "pack:dir": "node scripts/generate-icon.mjs && electron-builder --dir",
+    "dist:win": "node scripts/generate-icon.mjs && electron-builder --win nsis portable",
+    "dist": "node scripts/generate-icon.mjs && electron-builder"
   },
   "dependencies": {
-    "electron": "^45.8.3"
+    "@napi-rs/keyring": "^2.1.3"
+  },
+  "devDependencies": {
+    "electron": "^45.8.3",
+    "electron-builder": "^26.18.0"
+  },
+  "description": "Plainbase — Windows 本地极简 RAG 知识库（仅 txt/md），源锚定对话与可点击引用",
+  "author": "Li",
+  "build": {
+    "appId": "com.plainbase.app",
+    "productName": "Plainbase",
+    "asar": true,
+    "asarUnpack": [
+      "**/*.node",
+      "node_modules/@napi-rs/**"
+    ],
+    "files": [
+      "src/**",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "../../packages/core/src",
+        "to": "core/src",
+        "filter": [
+          "**/*.ts"
+        ]
+      }
+    ],
+    "directories": {
+      "output": "release",
+      "buildResources": "build"
+    },
+    "win": {
+      "target": [
+        "nsis",
+        "portable"
+      ],
+      "icon": "build/icon.png"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "artifactName": "Plainbase-Setup-${version}.${ext}"
+    },
+    "portable": {
+      "artifactName": "Plainbase-Portable-${version}.${ext}"
+    },
+    "linux": {
+      "target": [
+        "dir"
+      ],
+      "icon": "build/icon.png",
+      "category": "Office",
+      "executableName": "Plainbase"
+    }
   }
 }

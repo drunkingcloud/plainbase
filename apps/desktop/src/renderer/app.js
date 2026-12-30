@@ -167,7 +167,7 @@ $("open-settings").addEventListener("click", async () => {
   form.fullReadMaxTokens.value = config.fullReadMaxTokens;
   form.apiKey.value = "";
   form.cloudConsent.checked = config.cloudConsent;
-  $("settings-note").textContent = config.hasKey ? "已保存 API Key（加密存储）。" : "尚未保存 API Key。";
+  $("settings-note").textContent = config.hasKey ? `已保存 API Key。${config.secretNote ?? ""}` : `尚未保存 API Key。${config.secretNote ?? ""}`;
   dialog.showModal();
 });
 

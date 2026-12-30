@@ -1,15 +1,23 @@
 // Electron 主进程：进程内直调 core（一库三入口的 GUI 入口）。
-// Key 开发期经 safeStorage 加密落盘（Windows 上即 DPAPI）；正式版换 @napi-rs/keyring。
+// API Key 优先存系统凭据管理器（@napi-rs/keyring），不可用时回退 safeStorage 加密落盘。
 import { app, BrowserWindow, dialog, ipcMain, safeStorage } from "electron";
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { basename, join } from "node:path";
-import {
+import { pathToFileURL } from "node:url";
+import { createSecretStore, loadKeyringEntry } from "./secret-store.mjs";
+
+// core 定位：开发期用仓库内 packages/core；打包后 core 经 extraResources 放在 resources/core。
+// .ts 靠 Node 24 type stripping 直接运行（core 只用 erasable 语法）。
+const coreEntry = app.isPackaged
+  ? join(process.resourcesPath, "core", "src", "index.ts")
+  : join(import.meta.dirname, "../../../packages/core/src/index.ts");
+const {
   KnowledgeBase, scanNotebook, hybridSearch, createEmbedder, createReranker,
   CitationRegistry, buildGroundedMessages, buildFullReadMessages,
   estimateFullReadTokens, decideChatMode, decodeText, normalizeNewlines,
   parseCitationNumbers, streamChat, generateInsight, saveAnswerAsNote,
-} from "../../../packages/core/src/index.ts";
+} = await import(pathToFileURL(coreEntry).href);
 
 const DEFAULT_CONFIG = {
   notebookPath: "",
@@ -26,26 +34,37 @@ let win;
 let kb;
 let config = { ...DEFAULT_CONFIG };
 let apiKey = process.env.KB_API_KEY ?? "";
+const secretStore = createSecretStore({ keyringEntry: loadKeyringEntry(), safeStorage });
+// 旧版 safeStorage 密文（base64）；keyring 可用时迁移后清空，仅回退模式保留
+let legacyKeyEncrypted = "";
 
 function configPath() { return join(app.getPath("userData"), "config.json"); }
 function dbPath() { return join(app.getPath("userData"), "kb.db"); }
 
 function loadConfig() {
+  let saved = null;
   try {
-    const saved = JSON.parse(readFileSync(configPath(), "utf-8"));
+    saved = JSON.parse(readFileSync(configPath(), "utf-8"));
     config = { ...DEFAULT_CONFIG, ...saved.config };
-    if (saved.keyEncrypted && safeStorage.isEncryptionAvailable()) {
-      apiKey = safeStorage.decryptString(Buffer.from(saved.keyEncrypted, "base64"));
-    }
   } catch { /* 首次启动无配置 */ }
+  legacyKeyEncrypted = saved?.keyEncrypted ?? "";
+  if (apiKey) { // 环境变量优先（开发期），不触碰已存凭据
+    secretStore.markEnv();
+    return;
+  }
+  const loaded = secretStore.load(legacyKeyEncrypted);
+  apiKey = loaded.apiKey;
+  if (loaded.legacyEncrypted !== legacyKeyEncrypted) {
+    legacyKeyEncrypted = loaded.legacyEncrypted;
+    saveConfig(); // 迁移到凭据管理器后清掉 config 里的旧密文
+  }
+  console.info(`[secret-store] 后端=${secretStore.backend}，${secretStore.note}`);
 }
 
 function saveConfig() {
   mkdirSync(app.getPath("userData"), { recursive: true });
-  const keyEncrypted = apiKey && safeStorage.isEncryptionAvailable()
-    ? safeStorage.encryptString(apiKey).toString("base64")
-    : "";
-  writeFileSync(configPath(), JSON.stringify({ config, keyEncrypted }, null, 2));
+  // config.json 只存非敏感配置；keyEncrypted 仅在 safeStorage 回退模式下非空（密文）
+  writeFileSync(configPath(), JSON.stringify({ config, keyEncrypted: legacyKeyEncrypted }, null, 2));
 }
 
 function notebookId() {
@@ -122,13 +141,20 @@ function planChatMode(scope) {
 }
 
 function registerIpc() {
-  ipcMain.handle("config:get", () => ({ ...config, hasKey: Boolean(apiKey), fts5: kb.assertFts5() }));
+  const configView = () => ({
+    ...config, hasKey: Boolean(apiKey), fts5: kb.assertFts5(),
+    secretBackend: secretStore.backend, secretNote: secretStore.note,
+  });
+  ipcMain.handle("config:get", configView);
   ipcMain.handle("config:set", (_e, next) => {
     const { apiKey: newKey, ...rest } = next;
     config = { ...config, ...rest };
-    if (typeof newKey === "string" && newKey) apiKey = newKey;
+    if (typeof newKey === "string" && newKey) {
+      apiKey = newKey;
+      legacyKeyEncrypted = secretStore.save(newKey);
+    }
     saveConfig();
-    return { ...config, hasKey: Boolean(apiKey) };
+    return configView();
   });
   ipcMain.handle("notebook:pick", async () => {
     const result = await dialog.showOpenDialog(win, { properties: ["openDirectory"] });

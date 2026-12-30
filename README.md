@@ -16,7 +16,7 @@ embedding / rerank / chat 三个槽位分别可配，支持 Ollama 本地或硅�
 - rerank：`Qwen/Qwen3-Reranker-0.6B`（可关闭，纯本地模式无 rerank 端点时自动降级）
 - chat：`Qwen/Qwen3-32B`（引用纪律与综合能力优先；小模型会出现引用格式漂移与误拒答）
 
-云端 embedding 必须按笔记本显式同意，支持 `.kbignore`；API Key 加密存储，不进配置文件明文。
+云端 embedding 必须按笔记本显式同意，支持 `.kbignore`；API Key 优先存系统凭据管理器（`@napi-rs/keyring`，Windows 上即凭据管理器），不可用时回退 Electron safeStorage 加密存储，绝不进配置文件明文或日志；设置页会注明当前存储后端。
 
 ## 运行
 
@@ -27,6 +27,16 @@ cd apps/desktop
 npm install
 npm start
 ```
+
+打包 Windows 安装包（NSIS）+ 便携版（portable），在 Windows 上运行：
+
+```powershell
+cd apps/desktop
+npm install
+npm run dist:win
+```
+
+产物在 `apps/desktop/release/`：`Plainbase-Setup-<版本>.exe` 与 `Plainbase-Portable-<版本>.exe`。打包用 electron-builder，asar 开启、原生模块（keyring 的预编译 `.node`）经 asarUnpack 解出，core 引擎经 extraResources 放在 `resources/core`。图标 `apps/desktop/build/icon.png` 目前是占位图。
 
 CLI（开发期用环境变量传 Key）：
 
@@ -40,10 +50,11 @@ node apps/cli/src/kb.mjs search "你的问题" --notebook 我的笔记
 
 ```powershell
 node apps/cli/scripts/test/test-core.mjs
+node apps/desktop/scripts/test-secret-store.mjs
 ```
 
 覆盖 FTS5、云端同意门禁、`.kbignore`、GBK 解码、增量索引、chunker 行号、四个 MCP 工具与 scope 隔离。
 
 ## 状态
 
-阶段二首版：引擎与三栏客户端已通，真实语料（35 万字符小说）检索与引用验证通过。待办：Windows 真机验证、打包、全文直读双模式、对话持久化。详见 `docs/HANDOFF.md`。
+阶段二首版：引擎与三栏客户端已通，真实语料（35 万字符小说）检索与引用验证通过。全文直读双模式、对话持久化、keyring 接线与打包配置已落地（Linux 打包产物冒烟通过）；待办：Windows 真机验证与在 Windows 上出 NSIS/portable 安装包、30 题正式评测。详见 `docs/HANDOFF.md`。
