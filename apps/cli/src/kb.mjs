@@ -95,12 +95,23 @@ function toolErr(text, structured = {}) {
   return { content: [{ type: "text", text }], structuredContent: structured, isError: true };
 }
 
+function isLocalUrl(baseUrl) {
+  if (!baseUrl) return true;
+  try {
+    const { hostname } = new URL(baseUrl);
+    const host = hostname.toLowerCase();
+    return host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]";
+  } catch {
+    return false;
+  }
+}
+
 function modelDeps(kb) {
   const baseUrl = process.env.KB_EMBED_BASE_URL;
   const model = process.env.KB_EMBED_MODEL;
   const keyEnv = process.env.KB_API_KEY_ENV ?? "KB_API_KEY";
   const resolveSecret = async () => process.env[keyEnv];
-  const isLocal = baseUrl ? /127\.0\.0\.1|localhost/.test(baseUrl) : true;
+  const isLocal = isLocalUrl(baseUrl);
   const embed = baseUrl && model
     ? createEmbedder({
         id: "embed", provider: isLocal ? "ollama" : "openai-compatible",
@@ -231,19 +242,39 @@ async function serveMcp(kb, deps, tools, { admin = false } = {}) {
     });
 
     server.registerTool("scan_notebook", {
-      description: "[admin] 扫描并增量索引指定目录（默认使用当前笔记本路径）。云端 embedding 仍遵守笔记本同意门禁。",
+      description: "[admin] 扫描并增量索引已授权的笔记本目录（仅限已有记录或 config.json 中的 notebookPath；不修改云端索引同意状态）。",
       inputSchema: {
-        root_path: z.string().optional().describe("待扫描目录绝对路径；省略则使用已有记录或 config.json 中的目录"),
+        root_path: z.string().optional().describe("已授权目录的绝对路径；省略则使用已有记录或 config.json 中的 notebookPath"),
         notebook_id: z.string().optional().describe("目标 notebook_id；省略则按路径哈希或默认 notebook_id"),
-        allow_cloud: z.boolean().optional().describe("是否显式设置云端索引同意"),
       },
-    }, async ({ root_path, notebook_id, allow_cloud }) => {
-      const targetRoot = root_path ?? readSanitizedConfig()?.config?.notebookPath;
-      if (!targetRoot) return toolErr("缺少 root_path，且 config.json 中无 notebookPath。");
-      const targetId = notebook_id ?? desktopNotebookId(targetRoot);
+    }, async ({ root_path, notebook_id }) => {
+      const registered = kb.listNotebooks();
+      const configuredRoot = readSanitizedConfig()?.config?.notebookPath;
+      const allowedRoots = new Set(
+        [...registered.map((n) => n.rootPath), configuredRoot]
+          .filter(Boolean)
+          .map((p) => resolve(p).toLowerCase()),
+      );
+
+      let targetRoot = root_path;
+      let targetNotebook = null;
+      if (!targetRoot && notebook_id) {
+        targetNotebook = registered.find((n) => n.id === notebook_id) ?? null;
+        targetRoot = targetNotebook?.rootPath;
+      }
+      if (!targetRoot) targetRoot = configuredRoot;
+      if (!targetRoot) return toolErr("缺少 root_path，且未找到已登记或 config.json 中的 notebookPath。");
+
+      const normalizedTarget = resolve(targetRoot).toLowerCase();
+      if (!allowedRoots.has(normalizedTarget)) {
+        return toolErr(
+          `拒绝扫描未授权目录：${targetRoot}。请先在桌面端或本地 CLI（kb scan）中显式添加该笔记本。`,
+        );
+      }
+
+      const targetId = notebook_id ?? registered.find((n) => resolve(n.rootPath).toLowerCase() === normalizedTarget)?.id ?? desktopNotebookId(targetRoot);
       const name = targetRoot.split(/[\\/]/).filter(Boolean).pop() ?? targetId;
       kb.upsertNotebook(targetId, name, targetRoot);
-      if (typeof allow_cloud === "boolean") kb.setCloudIndexingConsent(targetId, allow_cloud);
       const result = await scanNotebook({
         kb,
         notebookId: targetId,
