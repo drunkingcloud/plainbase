@@ -38,7 +38,7 @@ npm install
 npm run dist:win
 ```
 
-产物在 `apps/desktop/release/`：`Plainbase-Setup-<版本>.exe` 与 `Plainbase-Portable-<版本>.exe`。打包用 electron-builder，asar 开启、原生模块（keyring 的预编译 `.node`）经 asarUnpack 解出，core 引擎经 extraResources 放在 `resources/core`。图标 `apps/desktop/build/icon.png` 目前是占位图。
+产物在 `apps/desktop/release/`：`PlainotebookLM-Setup-<版本>.exe` 与 `PlainotebookLM-Portable-<版本>.exe`。打包用 electron-builder，asar 开启、原生模块（keyring 的预编译 `.node`）经 asarUnpack 解出，core 引擎经 extraResources 放在 `resources/core`。图标 `apps/desktop/build/icon.png` 目前是占位图。
 
 CLI（开发期用环境变量传 Key）：
 
@@ -71,4 +71,4 @@ node apps/desktop/scripts/test-secret-store.mjs
 
 ## 状态
 
-阶段二首版：引擎与三栏客户端已通，真实语料（35 万字符小说）检索与引用验证通过。全文直读双模式、对话持久化、keyring 接线与打包配置已落地（Linux 打包产物冒烟通过）；待办：Windows 真机验证与在 Windows 上出 NSIS/portable 安装包、30 题正式评测。详见 `docs/HANDOFF.md`。
+阶段二：`v0.2.0` 已在 GitHub Releases 正式发布（含 NSIS Setup 与 Portable 版）；引擎、三栏客户端、多笔记本与多步翻书模式已通，真实语料（35 万字符小说）检索与引用验证通过。待办：Windows 真机全链路复测（含在线自动更新）、30 题正式评测。详见 `docs/HANDOFF.md`。

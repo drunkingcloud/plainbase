@@ -37,13 +37,15 @@
   - `packages/core/src/sections.ts` & `apps/desktop`：自动识别纯文本常见中英文章节行（如 `第X章` / `Chapter X`），6 点均匀采样 6,000 字生成 3–5 句高信息密度导览；生成完成后左栏按钮自动切换为「查看章节导览（N）」，点击打开弹窗支持逐节查看、手工编辑保存（`sections:update`）或确认后强制「重新生成全部」（`force: true`）。
 - MCP A+B 接管能力（`--admin` 显式开关，默认 4 个只读工具契约不变）：`apps/cli/src/kb.mjs` 新增 8 个数据库/运维工具（`list_notebooks`、`get_app_status`、`get_logs`、`scan_notebook`、`list_conversations`、`get_conversation`、`delete_conversation`、`save_note`）与 3 个 Live Bridge 工具（`desktop_status`、`desktop_logs`、`desktop_action`）；桌面端新增 `apps/desktop/src/bridge.mjs`（仅监听 `127.0.0.1`、随机 Bearer Token 写 `userData/bridge.json`、拒绝带 `Origin` 请求）并捕获渲染层 `console-message` warning/error 与主进程错误供实时查询。新增 `test-bridge.mjs` 并扩展 `test-mcp-sdk.mjs` 验证 `--admin`。
 - 桌面端自动更新（GitHub Releases）：接入 `electron-updater` 与 `publish` 配置（`drunkingcloud/plainotebooklm`）；NSIS 安装版支持检查 → 下载进度 → 一键重启更新，Portable 便携版回退到 GitHub Releases API 比对版本号并打开下载页，开发模式禁用；新增启动自动检查开关（默认开启、离线静默失败）与离线单元测试 `apps/desktop/scripts/test-updater.mjs`。
-- 新增 `.github/workflows/release.yml`：推送 `v*` Tag 时在 `windows-latest` 自动运行 `npm run dist:win` 并发布 NSIS/Portable 安装包、`latest.yml` 与 `.blockmap` 到 GitHub Releases（尚未触发真实 Tag 验证）。
+- 新增 `.github/workflows/release.yml`：推送 `v*` Tag 时在 `windows-latest` 自动运行 `npm run dist:win -- --publish never` 本地构建，再通过 `gh release` 单次原子发布 NSIS/Portable 安装包、`latest.yml` 与 `.blockmap` 到 GitHub Releases（避免并行上传产生重复草稿）；已在 `v0.2.0` 实测发布成功（Run `#53136754487`，`id=506442818`，含全部 4 个附件）。
 
 ### Changed
 - MCP 传输层换官方 SDK（`@modelcontextprotocol/sdk` 1.32.3 + zod）：删除手写 stdio JSON-RPC 分发，`kb --mcp` 改用 McpServer + StdioServerTransport 注册四工具；工具逻辑与 scope 锁死语义不变。新增 SDK Client 真实拉起子进程的冒烟测试（initialize/tools/list/tools/call/错误参数）。
 
 ### Added
 - 文档体系补齐：SPEC、architecture、pitfalls、ROADMAP、CHANGELOG、LICENSE（MIT）。
+- MCP 安全加固（`apps/cli/src/kb.mjs`）：`--admin` 下的 `scan_notebook` 移除 `allow_cloud` 参数（不再允许 MCP 直接修改云端索引同意门禁，需由用户在桌面端或本地 CLI 独立授权），并将 `root_path` 严格限制在已登记笔记本或 `config.json` 的 `notebookPath` 白名单内；`isLocal` 改用 `new URL().hostname` 精确校验 `localhost` / `127.0.0.1` / `::1`。
+- 发布工作流修复（`.github/workflows/release.yml`）：将 `electron-builder --publish always` 改为 `--publish never` 本地构建 + `gh release` 原子创建/上传，修复并行上传 `.exe` 与 `.blockmap` 导致产生重复 Draft Release 的竞态问题；已清理重复的 `v0.2.0` 草稿并正式发布 `v0.2.0`。
 
 ## 2026-12-30
 

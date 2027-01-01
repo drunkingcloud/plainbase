@@ -71,7 +71,7 @@ embedding / rerank / chat 分别可配，支持 Ollama 本地或硅基流动等 
 - 工具参数**不接受 scope**；scope 在构造时锁死（外部 MCP 由启动参数锁定 notebook，自研客户端拦截工具调用注入/覆写 scope）。
 - 工具返回稳定 locator 与 structuredContent，不返回展示引用编号。
 - MCP 传输层用官方 SDK（`@modelcontextprotocol/sdk`，McpServer + StdioServerTransport，工具参数以 zod schema 声明）；握手、版本协商、参数校验与错误格式由 SDK 负责，工具逻辑在 core 与传输解耦。
-- `--admin` 运维接管模式（显式开关，默认关闭）：在 4 个只读检索工具之外额外注册数据库/日志/对话/笔记工具（`list_notebooks`、`get_app_status`、`get_logs`、`scan_notebook`、`list_conversations`、`get_conversation`、`delete_conversation`、`save_note`）与桌面端 Live Bridge 工具（`desktop_status`、`desktop_logs`、`desktop_action`）；仍不暴露 API Key，默认只读模式契约不变。
+- `--admin` 运维接管模式（显式开关，默认关闭）：在 4 个只读检索工具之外额外注册数据库/日志/对话/笔记工具（`list_notebooks`、`get_app_status`、`get_logs`、`scan_notebook`、`list_conversations`、`get_conversation`、`delete_conversation`、`save_note`）与桌面端 Live Bridge 工具（`desktop_status`、`desktop_logs`、`desktop_action`）；`scan_notebook` 仅允许扫描已登记笔记本或 `config.json` 中的 `notebookPath`，且不接受/不修改云端索引同意状态；仍不暴露 API Key，默认只读模式契约不变。
 - 桌面端 Live Bridge 仅监听 `127.0.0.1`（默认端口 18769），每次启动生成随机 Bearer Token 写入 `userData/bridge.json`（退出清理），拒绝带 `Origin` 头的浏览器请求。
 - `--serve` 鉴权 HTTP 入口**尚未实现**（规划中，见 ROADMAP Later）；实现时必须校验 Origin/Host 防 DNS rebinding 并要求 Bearer Token。
 
@@ -97,4 +97,4 @@ embedding / rerank / chat 分别可配，支持 Ollama 本地或硅基流动等 
 - 真实 API 下全文直读模式的引用纪律（估算与拼装为离线验证）。
 - 语言跟随不稳：英文问题偶用中文回答，待提示词调优验证。
 - 安装包未签名（SmartScreen 会警告）；图标为占位图（脚本生成）。
-- 自动更新（`electron-updater` + GitHub Releases）与 `.github/workflows/release.yml` 已接线，尚未在真实 Release Tag 与 Windows 安装包上实测。
+- `.github/workflows/release.yml` 已在 `v0.2.0` 正式发布验证通过（Run `#53136754487`，`id=506442818`，含 Setup/Portable/latest.yml/blockmap）；`electron-updater` 在线自动更新仍待 Windows 安装版真机实测。
