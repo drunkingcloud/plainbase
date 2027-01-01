@@ -35,11 +35,11 @@ Windows 本地极简 RAG 知识库（仅 txt/md），全栈 TypeScript + Electro
 - 穷举研究协议、内存研究台账与可编辑章节导览（2026-12-30）：新增内部 `grep_text` 全书多词精确扫描（置于首位、不走 Top-8 截断、按词统计命中行数）、`read_source` 批量 `chunk_ids` 精读（单次最多 12 片）与内存研究台账 `record_finding`（自动去重并按直接实证/强推断/排除项分级），翻书轮数上限提至 10 轮 / 32,000 字符预算并升级多假设迭代追查协议（外部 MCP 仍严格 4 工具）；`sections.ts` 支持自动识别纯文本中英文章节行并以 6 点采样 6,000 字生成 3–5 句高密度要点；桌面端「生成章节导览」完成后自动变为「查看章节导览（N）」，支持弹窗查看、逐节手工修改保存及强制重新生成。5 套测试全过。
 - `v0.2.0` GitHub Actions Windows 打包与正式发布已成功（Run `#53136754487`，Release `id=506442818`，`draft=False`，唯一正式版含 `PlainotebookLM-Setup-0.2.0.exe` / `PlainotebookLM-Portable-0.2.0.exe` / `latest.yml` / `.blockmap`）；两份重复的 `v0.2.0` 旧草稿已删除（旧 `v0.1.0` 的两份 `Plainbase` 草稿 `503883944` / `503883945` 暂留）。
 - 安全与隐私收口（2026-12-31）：`apps/cli/src/kb.mjs` 移除 `--admin` 下 `scan_notebook` 的 `allow_cloud` 参数、限制 `root_path` 为已登记/`config.json` 白名单，并将 `isLocal` 改为严格 `URL.hostname` 校验（提交 `c3b37aa`）；仓库全部历史提交作者/提交者邮箱已统一重写为 GitHub `noreply` 邮箱并配置 `includeIf` 自动切换。
-- 长文本（小说）理解增强与代理支持已落地（2027-01-02，详见 `docs/long-text-reading-plan.md`）：
-  - `packages/core/src/http.ts`：新增零依赖 `setFetchImpl` / `coreFetch` / `isContextLengthError`；桌面端通过 `session.fromPartition("persist:api")` 支持「跟随系统代理 / 自定义代理 / 直连」，设置页提供代理配置与 DeepSeek-V4.1-Flash (1M) 等快捷模型预设，「测试连接」实时按表单代理验证。
+- 长文本理解增强、三模型独立连接、自动模型检测与泛用章节导览已落地并发布 `v0.3.0`（2027-01-02，详见 `docs/long-text-reading-plan.md`）：
+  - `packages/core/src/http.ts` & `apps/desktop/src/secret-store.mjs` & `main.mjs`：新增零依赖 `setFetchImpl` / `coreFetch` / `isContextLengthError`；桌面端拆分 Chat / Embedding / Rerank 独立 Base URL 与多槽位 API Key（`embed-api-key`、`rerank-api-key`，仅同源继承防泄露）；通过 `persist:api` 与 `persist:api-direct` 支持「跟随系统代理 / 自定义代理 / 直连」及 Embedding/Rerank 独立直连分流；新增 `models:list`（OpenAI `/models` 与 Ollama `/api/tags`）与 `models:inspect` 两层 Chat 上下文自动检测与预算联动（移除了写死的快捷预设下拉框）。
   - `packages/core/src/chat.ts`：全文直读改为前缀缓存友好布局（确定性排序 + 全文前置 + 固定确认 + 历史/问题后置），流式请求采集 `usage` 并展示缓存命中率；新增 `computeEffectiveFullReadBudget` 动态预算与超限自动降级分段精读；新增 `buildSegmentedReadMessages` 三层拼装。
-  - `packages/core/src/chunker.ts` & `sections.ts` & `segmented.ts`：纯文本遇章节行自动断片；章节导览改为整章批量并发生成（含人物/伏笔变动）；新增虚拟分段与分段精读（全书地图 + 1–3 连续原文段 + 段外零散切片，无地图自动降级章节目录）。
-  - `packages/core/src/tools.ts` & `agent.ts` & 桌面端：对话顶栏新增「深度翻书」开关，内置翻书新增 `read_segment` 工具（外部 MCP 仍严格 4 工具）与动态工具字符预算；5 套离线测试与语法检查全部通过，待真机实测 DeepSeek-V4.1-Flash 与 NotebookLM 对比。
+  - `packages/core/src/chunker.ts` & `sections.ts` & `segmented.ts`：纯文本遇章节行自动断片；章节导览升级为通用三槽位紧凑格式（`核心：…｜实体：…｜推进：…`）整章批量并发生成；`buildBookMap` 修复 `24,000` 字符尾部硬截断，改为按比例收紧与相邻折叠确保首尾全覆盖；`planSegmentedRead` 叠加章节导览+别名匹配加权参与选段。
+  - `packages/core/src/tools.ts` & `agent.ts` & 桌面端：对话顶栏新增「深度翻书」开关，内置翻书新增 `read_segment` 工具（外部 MCP 仍严格 4 工具）与动态工具字符预算；5 套离线测试与语法检查全部通过，已打 `v0.3.0` Tag 推送触发 GitHub Releases 自动构建。
 - 尚未做：30 题正式评测、Windows 真机验证、在 Windows 上跑 npm run dist:win 出 NSIS/portable 并验证凭据管理器真机读写（Linux VM 交叉构建已实测失败：缺 wine 且只装了 linux 版 keyring .node，Windows 上 npm install 会装 win32 版，故必须在 Windows 构建）。pnpm 未在 VM 安装（desktop 用 npm）。
 
 - 文档体系已补齐（2026-12-30，Li 批准整套方案）：SPEC.md（单一事实源）、docs/architecture.md、CHANGELOG.md、LICENSE（MIT，版权人 Li）、docs/pitfalls.md（13 条踩坑）、ROADMAP.md；README 补文档导航。核对发现：`--serve` HTTP 入口尚未实现（PROJECT.md 形态描述与实现不一致），SPEC/ROADMAP 已如实标注为规划项，PROJECT.md 待修正或保留为目标形态说明。
@@ -63,7 +63,7 @@ Windows 本地极简 RAG 知识库（仅 txt/md），全栈 TypeScript + Electro
 
 - `README.md` 运行/打包/测试命令与文档导航；`SPEC.md` 单一事实源；`ROADMAP.md` 方向；`CHANGELOG.md` 变更
 - `PROJECT.md` 入口与硬性要求速记；`docs/architecture.md` 架构；`docs/design-decisions.md` 决策与修正；`docs/pitfalls.md` 踩坑记录
-- `packages/core/src/` 核心引擎 12 模块（tokenizer/vector-math/encoding/types/chunker/db/providers/retrieval/ingestion/tools/chat/insights）
+- `packages/core/src/` 核心引擎 16 模块（tokenizer/vector-math/encoding/types/chunker/db/providers/retrieval/ingestion/tools/chat/insights/agent/sections/http/segmented）
 - `apps/desktop/` Electron 三栏客户端（main/preload/renderer/secret-store/updater）；`apps/cli/` CLI + MCP stdio + spike/test 脚本
 - `eval/eval-dataset.template.json` 评测集模板；`output/` 实测报告（epub 语料与 kb.db 不入库）
 

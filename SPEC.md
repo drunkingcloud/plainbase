@@ -26,9 +26,12 @@ Windows 本地极简 RAG 知识库：只支持 `.txt` / `.md` 纯文本，文本
 - 增量索引：按文件 SHA-256 判断变更；尊重 `.kbignore`。
 - AI 生成笔记标记 `is_ai_note = 1`，默认不勾选为来源，防幻觉自循环。
 
-## 3. 模型三槽位
+## 3. 模型三槽位与独立连接
 
-embedding / rerank / chat 分别可配，支持 Ollama 本地或硅基流动等 OpenAI 兼容 API；摘要、建议问题、查询改写复用 chat 模型，不设第四槽位。
+chat / embedding / rerank 三个角色各自拥有**独立的 Base URL 与 API Key 凭据槽位**（`api-key`、`embed-api-key`、`rerank-api-key`），支持 Ollama 本地、国内聚合商与海外 API 自由混搭；摘要、建议问题、章节导览复用 chat 模型，不设第四槽位。
+
+- **同源继承与防泄露**：Embedding/Rerank 留空 Base URL（或与上层同源）时自动复用上层 Key；填写不同域名的独立 Base URL 时绝不将上层 Key 发送给第三方域名；本地 `localhost` / `127.0.0.1` 自动免 Key。
+- **自动拉取模型与上下文检测**：桌面端支持通过 `models:list`（OpenAI 兼容 `GET /models` 与 Ollama `GET /api/tags`）拉取可用模型并按角色置顶；选择 Chat 模型时通过 `models:inspect` 两层检测上下文长度（接口 `context_length` / `max_model_len` 等元数据或 Ollama `/api/show` 优先，常见模型名规则兜底），自动联动填充上下文窗口、输出预留与全文直读上限（保留用户手动设 `0` 禁用全文直读）。
 
 实测默认搭配（2026-12-29，硅基流动）：
 
@@ -46,14 +49,14 @@ embedding / rerank / chat 分别可配，支持 Ollama 本地或硅基流动等 
 
 ## 4. 四模式路由（全文直读 / 分段精读 / 多步翻书 / 混合检索）
 
-- 有效全文直读预算由 `computeEffectiveFullReadBudget` 动态计算：`min(fullReadMaxTokens, floor(chatContextWindow × 0.75) - systemAndHistory - outputReserveTokens)`（`fullReadMaxTokens = 0` 禁用全文直读；默认 `chatContextWindow = 128000`、`outputReserveTokens = 8192`、`fullReadMaxTokens = 300000`，设置页提供 DeepSeek-V4.1-Flash 1M 等一键预设）。
+- 有效全文直读预算由 `computeEffectiveFullReadBudget` 动态计算：`min(fullReadMaxTokens, floor(chatContextWindow × 0.75) - systemAndHistory - outputReserveTokens)`（`fullReadMaxTokens = 0` 禁用全文直读；默认 `chatContextWindow = 128000`、`outputReserveTokens = 8192`、`fullReadMaxTokens = 300000`，选择 Chat 模型时自动按检测结果联动填充并支持手动微调）。
 - 勾选来源的估算 token ≤ 有效预算 → **全文直读（`full-read`）**；超过 → 默认进入 **分段精读（`segmented`）**；用户在对话顶栏开启「深度翻书」→ **多步翻书（`agentic`）**；全文直读若触发接口 `context_length_exceeded` 自动降级为分段精读；多步翻书若接口不支持 Function Calling 自动降级为 **混合检索（`retrieval`）**。
 - 估算口径：CJK 字符 1 token/字，其余字符 3.8 字符/token，另加每行行号标记、段头与文件级开销。
 - 全文拼装与前缀缓存：文件与切片按路径与行号确定性排序，全文置于系统提示之后的首条 user 消息（后接固定 assistant 确认），历史对话与当轮问题接在末尾，满足 DeepSeek 等 0-token 左前缀缓存规则；流式对话默认请求 `stream_options.include_usage` 并在界面展示缓存命中率（接口不支持时自动无感回退）。
-- 分段精读引擎（`segmented.ts`）：不手动拆文件，运行时沿章节/分节边界动态打包为连续原文段；三层组装为 `[第 0 层] 全书章节导览地图`（置于稳定前缀便于缓存，无 `[N]` 编号，只用于导航不可作证；未生成摘要时自动降级为章节标题+行号目录）+ `[第 1 层] 1–3 个命中最密集的完整连续原文段`（跨全书分散命中自动覆盖首尾段）+ `[第 2 层] 段外高分零散切片及邻片`。
-- 纯文本章切与批量全书地图：`chunker.ts` 对无 Markdown `#` 标题的纯文本小说/长文自动识别「第X章/卷/回/节」「Chapter N」「Part N」并强制断片、写入 `heading`；`sections.ts` 改为读取完整章节内容并按批（每批最多 10 章 / 45,000 字，3 路并发）输出 JSON 数组摘要（含人物状态/伏笔变动，单章超长时分段读完再合并，非 JSON 响应自动单章回退）。
+- 分段精读引擎（`segmented.ts`）：不手动拆文件，运行时沿章节/分节边界动态打包为连续原文段；三层组装为 `[第 0 层] 全书章节导览地图`（置于稳定前缀便于缓存，无 `[N]` 编号，只用于导航不可作证；未生成摘要时自动降级为章节标题+行号目录；超出 `maxMapChars` 预算时按比例收紧每条摘要或自动折叠相邻区间，绝不截断丢弃后半文档）+ `[第 1 层] 1–3 个命中最密集的完整连续原文段`（结合原文混合检索与章节导览+别名匹配共同打分，跨全书分散命中自动覆盖首尾段）+ `[第 2 层] 段外高分零散切片及邻片`。
+- 纯文本章切与泛用章节导览：`chunker.ts` 对无 Markdown `#` 标题的纯文本长文自动识别「第X章/卷/回/节」「Chapter N」「Part N」并强制断片、写入 `heading`；`sections.ts` 读取完整章节内容并按批（每批最多 10 章 / 45,000 字，3 路并发）输出通用三槽位紧凑格式（`核心：…｜实体：…｜推进：…`，同时适配小说、哲学社科、技术文档与研究笔记；单章超长时分段读完再合并，非 JSON 响应自动单章回退）。
 - 多步翻书引擎（`agent.ts`）：在原有 6 个内置只读工具基础上新增 `read_segment`（查看虚拟分段目录或整段精读，外部 MCP 仍严格保持 4 工具契约），单次工具结果字符预算按模型有效预算动态计算（32,000–120,000 字符）。
-- 网络代理支持：`packages/core/src/http.ts` 提供零依赖 `setFetchImpl` 注入点；桌面端通过独立 `session.fromPartition("persist:api")` 接入 `跟随系统代理` / `自定义代理（HTTP/HTTPS/SOCKS5）` / `直连` 三档配置，「测试连接」实时按表单代理探测连通性。
+- 网络代理与直连分流：`packages/core/src/http.ts` 提供零依赖 `setFetchImpl` 注入点；桌面端通过独立 `persist:api` 与 `persist:api-direct` Electron session 支持 `跟随系统代理` / `自定义代理（HTTP/HTTPS/SOCKS5）` / `直连` 三档配置，并允许为 Embedding / Rerank 单独开启「不走代理（直连）」；「测试连接」按各自独立连接与直连策略并行探测。
 - 界面常驻模式徽标：勾选变化或切换「深度翻书」即重新估算，显示当前模式与估算/上限；每条回答带模式标签、精读段数与缓存命中率。
 - 至少勾选 1 篇来源才可提问；勾选为空时禁用提问并提示「请先在左侧勾选至少一个来源文件」（空勾选不得退化为整库全选，防 AI 笔记隔离被击穿）。
 
@@ -98,4 +101,4 @@ embedding / rerank / chat 分别可配，支持 Ollama 本地或硅基流动等 
 - 真实 API 下全文直读模式的引用纪律（估算与拼装为离线验证）。
 - 语言跟随不稳：英文问题偶用中文回答，待提示词调优验证。
 - 安装包未签名（SmartScreen 会警告）；图标为占位图（脚本生成）。
-- `.github/workflows/release.yml` 已在 `v0.2.0` 正式发布验证通过（Run `#53136754487`，`id=506442818`，含 Setup/Portable/latest.yml/blockmap）；`electron-updater` 在线自动更新仍待 Windows 安装版真机实测。
+- `.github/workflows/release.yml` 已在 `v0.2.0` 正式发布验证通过（Run `#53136754487`，`id=506442818`，含 Setup/Portable/latest.yml/blockmap），现已推送 `v0.3.0` 触发正式构建发布；`electron-updater` 在线自动更新仍待 Windows 安装版真机实测。

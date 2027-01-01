@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [0.3.0] - 2027-01-02
+
 ### Added
 - **长文本（小说）理解增强、海外 API 代理与三模型独立连接**（详见 `docs/long-text-reading-plan.md`）：
   - **前缀缓存与动态上下文预算**（`packages/core/src/chat.ts`、`apps/desktop/src/main.mjs`）：全文直读改用确定性排序并将全文置于系统提示之后的首条 user 消息，多轮追问可命中 DeepSeek 等严格左前缀缓存；流式请求捕获 `usage` 并在界面展示缓存命中率；支持按模型配置 `chatContextWindow`、`outputReserveTokens` 与 `fullReadMaxTokens`，英文估算调整为 3.8 字符/token，触发 `context_length_exceeded` 时自动降级为分段精读。

@@ -12,13 +12,16 @@ Windows 本地极简长文本知识库（原名 Plainbase）：只支持 `.txt` 
 
 ## 模型配置
 
-embedding / rerank / chat 三个槽位分别可配，支持 Ollama 本地或硅基流动等 OpenAI 兼容 API。实测默认搭配：
+chat / embedding / rerank 三个角色各自拥有**独立的 Base URL 与 API Key 凭据槽位**（留空且同源时自动继承上层，跨域名绝不泄露 Key），支持海外/国内/本地 Ollama 自由混搭：
 
-- embedding：`Qwen/Qwen3-Embedding-0.6B`
-- rerank：`Qwen/Qwen3-Reranker-0.6B`（可关闭，纯本地模式无 rerank 端点时自动降级）
-- chat：`Qwen/Qwen3-32B`（引用纪律与综合能力优先；小模型会出现引用格式漂移与误拒答）
+- 支持 **网络代理**（跟随系统代理 / 自定义 HTTP·HTTPS·SOCKS5 / 直连），并支持为 Embedding / Rerank 单独勾选「不走代理（直连）」。
+- 支持 **一键获取可用模型列表**（OpenAI 兼容 `GET /models` 与本地 Ollama `GET /api/tags`，按角色将匹配模型置顶）与 **Chat 模型上下文长度两层自动检测**（接口元数据 / Ollama `/api/show` 优先，常见模型名兜底），自动联动填充上下文窗口、输出预留与全文直读上限。
+- 默认参考搭配：
+  - embedding：`Qwen/Qwen3-Embedding-0.6B`（留空则纯本地 FTS5 检索）
+  - rerank：`Qwen/Qwen3-Reranker-0.6B`（可关闭，纯本地模式自动跳过）
+  - chat：`Qwen/Qwen3-32B` 或 1M 上下文模型（如 `deepseek-flash`、`gemini-2.5-flash`）
 
-云端 embedding 必须按笔记本显式同意，支持 `.kbignore`；API Key 优先存系统凭据管理器（`@napi-rs/keyring`，Windows 上即凭据管理器），不可用时回退 Electron safeStorage 加密存储，绝不进配置文件明文或日志；设置页会注明当前存储后端。
+云端接口必须按笔记本显式同意，支持 `.kbignore`；各槽位 API Key 优先存系统凭据管理器（`@napi-rs/keyring`，Windows 上即凭据管理器），不可用时回退 Electron safeStorage 加密存储，绝不进配置文件明文或日志；设置页会注明当前存储后端。
 
 ## 运行
 
@@ -71,4 +74,4 @@ node apps/desktop/scripts/test-secret-store.mjs
 
 ## 状态
 
-阶段二：`v0.2.0` 已在 GitHub Releases 正式发布（含 NSIS Setup 与 Portable 版）；引擎、三栏客户端、多笔记本与多步翻书模式已通，真实语料（35 万字符小说）检索与引用验证通过。待办：Windows 真机全链路复测（含在线自动更新）、30 题正式评测。详见 `docs/HANDOFF.md`。
+阶段二：`v0.3.0` 已发布（GitHub Releases 自动构建 NSIS Setup 与 Portable 版）；支持四模式长文本阅读（全文直读含前缀缓存 / 分段精读 / 多步翻书 / 混合检索）、三模型独立连接与代理分流、自动拉取模型列表与上下文检测、以及泛用三槽位章节导览与全覆盖地图。待办：Windows 真机全链路复测（含在线自动更新与长文对比评测）、30 题正式评测。详见 `docs/HANDOFF.md`。
