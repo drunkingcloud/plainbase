@@ -4,6 +4,18 @@
 
 ## [Unreleased]
 
+### Added
+- **长文本（小说）理解增强、海外 API 代理与三模型独立连接**（详见 `docs/long-text-reading-plan.md`）：
+  - **前缀缓存与动态上下文预算**（`packages/core/src/chat.ts`、`apps/desktop/src/main.mjs`）：全文直读改用确定性排序并将全文置于系统提示之后的首条 user 消息，多轮追问可命中 DeepSeek 等严格左前缀缓存；流式请求捕获 `usage` 并在界面展示缓存命中率；支持按模型配置 `chatContextWindow`、`outputReserveTokens` 与 `fullReadMaxTokens`，英文估算调整为 3.8 字符/token，触发 `context_length_exceeded` 时自动降级为分段精读。
+  - **三模型独立连接、按角色直连分流与网络代理**（`packages/core/src/http.ts`、`apps/desktop/src/secret-store.mjs`、`apps/desktop/src/main.mjs`、`renderer/index.html`）：
+    - core 新增零依赖 `setFetchImpl` 注入点；桌面端通过独立 Electron session 支持「跟随系统代理 / 自定义代理（HTTP/HTTPS/SOCKS5）/ 直连」三档切换；
+    - 拆分 Chat / Embedding / Rerank 独立 Base URL 与独立 API Key 凭据槽位（`embed-api-key`、`rerank-api-key`，仅同源时自动继承上层 Key，防止跨域名泄露）；
+    - 新增 Embedding / Rerank 独立「不走代理（直连）」开关（适合海外 Chat + 国内硅基流动/本地 Ollama 混搭），「测试连接」按各自独立连接与直连策略并行探测。
+  - **自动拉取可用模型与两层上下文自动检测**（`apps/desktop/src/main.mjs`、`preload.cjs`、`renderer/app.js`）：新增 `models:list`（支持 OpenAI 兼容 `GET /models` 与 Ollama `GET /api/tags`，按角色将匹配模型置顶）与 `models:inspect`；拉取或选中 Chat 模型时优先读取接口返回的 `context_length` 等元数据或 Ollama `/api/show`，否则按常见模型名推算并自动联动填充上下文窗口、输出预留与全文直读上限（保留手动设 `0` 禁用全文直读）。
+  - **纯文本章切与批量整章全书地图**（`packages/core/src/chunker.ts`、`sections.ts`）：`chunkText` 遇纯文本章节行强制断片并写入 `heading`；`generateSectionSummaries` 改为读取完整章节内容并按批（10 章 / 45,000 字，3 路并发）批量生成高密度摘要（含人物状态与伏笔变动），超长单章自动分段合并。
+  - **虚拟分段与分段精读模式**（`packages/core/src/segmented.ts`）：超出全文预算时默认走分段精读（`[第 0 层] 全书地图` + `[第 1 层] 1–3 个连续原文段` + `[第 2 层] 段外零散切片及邻片`），无摘要时自动降级为章节目录；对话顶栏新增「深度翻书」开关，多步翻书新增内部 `read_segment` 工具与动态字符预算（外部 MCP 仍保持 4 工具契约）。
+  - **测试覆盖**：`test-core.mjs` 与 `test-secret-store.mjs` 补齐前缀缓存不变性、动态预算、纯文本章切、批量摘要、虚拟分段与三层拼装、无摘要降级、`read_segment`、代理注入与多槽位凭据清除单测，全部 5 套测试通过。
+
 ## [0.2.0] - 2026-12-30
 
 ### Changed

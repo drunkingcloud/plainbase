@@ -6,6 +6,8 @@ import { createRequire } from "node:module";
 export const KEYRING_SERVICE = "PlainotebookLM";
 export const LEGACY_KEYRING_SERVICE = "Plainbase";
 export const KEYRING_ACCOUNT = "api-key";
+export const EMBED_KEYRING_ACCOUNT = "embed-api-key";
+export const RERANK_KEYRING_ACCOUNT = "rerank-api-key";
 
 const BACKEND_NOTES = {
   keyring: "API Key 存于系统凭据管理器（Windows 凭据管理器）。",
@@ -40,6 +42,16 @@ export function createSecretStore({ keyringEntry = null, safeStorage = null, log
     } catch (err) {
       keyringBroken = true;
       log.warn(`[secret-store] 凭据管理器写入失败，回退 safeStorage：${err.message}`);
+      return false;
+    }
+  }
+
+  function tryKeyringDelete() {
+    if (keyringBroken || typeof keyringEntry?.deletePassword !== "function") return false;
+    try {
+      keyringEntry.deletePassword();
+      return true;
+    } catch {
       return false;
     }
   }
@@ -100,30 +112,43 @@ export function createSecretStore({ keyringEntry = null, safeStorage = null, log
     },
 
     markEnv() { backend = "env"; },
+
+    // 清除当前槽位的已保存 Key，返回 "" 以清空对应 legacyEncrypted。
+    clear() {
+      tryKeyringDelete();
+      return "";
+    },
   };
 }
 
 // 加载 @napi-rs/keyring（原生模块，预编译 .node；打包时 asarUnpack）。
 // 加载或构造失败返回 null，由 createSecretStore 走回退。
-export function loadKeyringEntry(log = console) {
+export function loadKeyringEntry(log = console, account = KEYRING_ACCOUNT) {
   try {
     const require = createRequire(import.meta.url);
     const { Entry } = require("@napi-rs/keyring");
-    const primary = new Entry(KEYRING_SERVICE, KEYRING_ACCOUNT);
-    const legacy = new Entry(LEGACY_KEYRING_SERVICE, KEYRING_ACCOUNT);
+    const primary = new Entry(KEYRING_SERVICE, account);
+    const legacy = account === KEYRING_ACCOUNT ? new Entry(LEGACY_KEYRING_SERVICE, account) : null;
     return {
       getPassword() {
         const val = primary.getPassword();
         if (val) return val;
-        const oldVal = legacy.getPassword();
-        if (oldVal) {
-          try { primary.setPassword(oldVal); } catch { /* 迁移失败不阻断读取 */ }
-          return oldVal;
+        if (legacy) {
+          const oldVal = legacy.getPassword();
+          if (oldVal) {
+            try { primary.setPassword(oldVal); } catch { /* 迁移失败不阻断读取 */ }
+            return oldVal;
+          }
         }
         return null;
       },
       setPassword(v) { return primary.setPassword(v); },
-      deletePassword() { return primary.deletePassword(); },
+      deletePassword() {
+        try { primary.deletePassword(); } catch { /* ignore */ }
+        if (legacy) {
+          try { legacy.deletePassword(); } catch { /* ignore */ }
+        }
+      },
     };
   } catch (err) {
     log.warn(`[secret-store] @napi-rs/keyring 加载失败，回退 safeStorage：${err.message}`);

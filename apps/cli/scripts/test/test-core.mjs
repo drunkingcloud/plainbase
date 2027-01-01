@@ -8,9 +8,13 @@ import { join } from "node:path";
 import {
   KnowledgeBase, scanNotebook, KnowledgeTools, chunkText, tokenize,
   CitationRegistry, estimateTokens, estimateFullReadTokens, decideChatMode,
-  buildFullReadMessages, parseCitationNumbers, hybridSearch, hybridSearchDetailed,
+  computeEffectiveFullReadBudget, sortFullReadFiles,
+  buildFullReadMessages, buildSegmentedReadMessages,
+  parseCitationNumbers, hybridSearch, hybridSearchDetailed,
   runAgenticChat, generateSectionSummaries, planFileSections,
   parseAliasGroups, formatAliasGroups,
+  buildVirtualSegments, buildBookMap, planSegmentedRead,
+  setFetchImpl, getFetchImpl, isContextLengthError,
 } from "../../../../packages/core/src/index.ts";
 
 const DIM = 256;
@@ -129,11 +133,16 @@ const fullReadFiles = [{ relPath: "架构.md", text: archText, chunks: archChunk
 const registry = new CitationRegistry();
 const fullCitations = registry.register(archChunks);
 const fullMsgs = buildFullReadMessages(fullCitations, fullReadFiles, "混合检索怎么组成？");
-const fullBody = fullMsgs[fullMsgs.length - 1].content;
+// 前缀缓存布局：fullMsgs[0]=system, fullMsgs[1]=选中来源全文, fullMsgs[2]=固定确认, fullMsgs[last]=问题
+const fullBody = fullMsgs[1].content;
+const fullQuestion = fullMsgs[fullMsgs.length - 1].content;
+assert.equal(fullMsgs[0].role, "system");
+assert.equal(fullMsgs[1].role, "user");
+assert.equal(fullMsgs[2].role, "assistant");
 assert.ok(fullBody.includes("[1] 文件: 架构.md"), "段首应有引用编号");
 assert.ok(fullBody.includes("L1 # 架构"), "标题行应带行号标记并入首段");
 assert.ok(fullBody.includes("L5 混合检索由向量召回"), "正文行号应与原文一致");
-assert.ok(fullBody.includes("问题：混合检索怎么组成？"));
+assert.ok(fullQuestion.includes("问题：混合检索怎么组成？"));
 const est = estimateFullReadTokens(fullReadFiles);
 assert.ok(est > estimateTokens(archText), "估算应含行号/段头开销");
 assert.equal(decideChatMode(est, est), "full-read", "小文件在阈值内走全文");
@@ -191,7 +200,7 @@ const longLocators = longChunks.map((c, idx) => ({
 const longReg = new CitationRegistry();
 const longCites = longReg.register(longLocators);
 const longMsgs = buildFullReadMessages(longCites, [{ relPath: "长行.txt", text: longLine, chunks: longLocators }], "内容是什么？");
-const longPrompt = longMsgs[longMsgs.length - 1].content;
+const longPrompt = longMsgs[1].content;
 for (let i = 1; i <= longLocators.length; i++) {
   const segMatch = longPrompt.match(new RegExp(`\\[${i}\\] 文件: 长行\\.txt[^\\n]*\\n([^\\n]+)`));
   assert.ok(segMatch && segMatch[1].trim().length > 0, `超长单行第 [${i}] 段正文不应为空`);
@@ -396,7 +405,7 @@ assert.equal(normalMock.requests.length, 3);
 assert.ok(Array.isArray(normalMock.requests[0].body.tools), "带工具请求应包含 tools 数组");
 assert.equal(normalMock.requests[0].body.tools[0].type, "function");
 assert.equal(normalMock.requests[0].body.stream, false);
-assert.equal(normalMock.requests[0].body.tools.length, 6, "应注册全部 6 个内置翻书工具（含 grep_text 与 record_finding）");
+assert.equal(normalMock.requests[0].body.tools.length, 7, "应注册全部 7 个内置翻书工具（含 grep_text、read_segment 与 record_finding）");
 for (const tool of normalMock.requests[0].body.tools) {
   assert.ok(!("scope" in (tool.function.parameters?.properties ?? {})), `${tool.function.name} 参数不得包含 scope`);
 }
@@ -703,4 +712,136 @@ const ledgerToolMsg = ledgerMock.requests[1].body.messages.find((m) => m.role ==
 assert.ok(ledgerToolMsg.includes("【强推断（1）】") && ledgerToolMsg.includes("第138章"));
 grepKb.close();
 
-console.log("全部测试通过: FTS5 / 同意门禁 / .kbignore / GBK / 增量 / chunker 行号 / 4 工具 / scope 隔离 / 双模式路由 / 全文拼装 / 对话持久化 / 回归用例 / 位置分桶 / 虚拟锚点 / agent 多轮与降级");
+// ---- 长文本（小说）增强专项测试 ----
+// 1. 有效全文直读预算：按模型上下文窗口、输出预留与用户有效上限动态计算
+assert.equal(
+  computeEffectiveFullReadBudget({ contextWindow: 1000000, outputReserveTokens: 8192, fullReadMaxTokens: 300000 }),
+  300000,
+  "1M 模型应受用户 300k 有效上限约束",
+);
+assert.equal(
+  computeEffectiveFullReadBudget({ contextWindow: 128000, outputReserveTokens: 8192, fullReadMaxTokens: 300000 }),
+  128000 * 0.75 - 8192 - 2600,
+  "128k 模型应按 0.75 窗口扣除输出预留与系统/历史开销",
+);
+assert.equal(
+  computeEffectiveFullReadBudget({ contextWindow: 1000000, outputReserveTokens: 8192, fullReadMaxTokens: 0 }),
+  0,
+  "fullReadMaxTokens=0 时禁用全文直读",
+);
+assert.equal(decideChatMode(400000, 300000, "segmented"), "segmented", "超预算默认切分段精读");
+
+// 2. 前缀缓存不变性：多轮追问下 fullMsgs[0..2] 字节完全一致
+const turn1 = buildFullReadMessages(fullCitations, fullReadFiles, "第一问");
+const turn2 = buildFullReadMessages(fullCitations, fullReadFiles, "第二问", [
+  { role: "user", content: "第一问" },
+  { role: "assistant", content: "第一答[1]。" },
+]);
+assert.equal(turn1[0].content, turn2[0].content);
+assert.equal(turn1[1].content, turn2[1].content, "多轮追问全文前缀必须字节一致以命中缓存");
+assert.equal(turn1[2].content, turn2[2].content);
+assert.equal(turn2[turn2.length - 1].content, "问题：第二问");
+
+// 3. 纯文本章切：无 Markdown # 标题的小说遇「第X章」自动断片并记录章节标题
+const novelText = [
+  "第一章：启程",
+  "林远背起行囊离开小镇，临走前把一枚青铜钥匙藏进衣领。",
+  "",
+  "第二章：迷雾",
+  "三日后抵达江岸，摆渡人认出了那枚青铜钥匙的纹路。",
+  "",
+  "第三章：真相",
+  "原来青铜钥匙属于失踪十年的老船长，打开了暗阁中的航海日志。",
+].join("\n");
+const chapterNovelChunks = chunkText(novelText);
+assert.equal(chapterNovelChunks.length, 3, "纯文本三章应自动按章节断成 3 片");
+assert.equal(chapterNovelChunks[0].heading, "第一章：启程");
+assert.equal(chapterNovelChunks[1].heading, "第二章：迷雾");
+assert.equal(chapterNovelChunks[2].heading, "第三章：真相");
+
+// 4. 批量章节导览 JSON 模式 + 虚拟分段 + 分段精读三层组装 + 无摘要降级 + read_segment 工具
+const segKb = new KnowledgeBase(":memory:");
+segKb.upsertNotebook("nb-seg", "小说分段测试", root);
+segKb.indexFile("nb-seg", "长篇.txt", "seg-sha-1", "utf-8", chapterNovelChunks);
+const segScope = { notebookId: "nb-seg" };
+
+// 4a. 未生成摘要时 buildBookMap 自动降级为章节标题目录
+const mapFallback = buildBookMap(segKb, segScope);
+assert.equal(mapFallback.hasSummaries, false);
+assert.ok(mapFallback.text.includes("第一章：启程") && mapFallback.text.includes("未生成摘要"));
+
+// 4b. 批量 JSON 摘要生成：3 章合并 1 次 API 请求完成
+const batchMock = await startMockServer((_body, res) => {
+  res.writeHead(200, { "content-type": "application/json" });
+  res.end(JSON.stringify({
+    choices: [{
+      message: {
+        content: JSON.stringify([
+          { sectionIndex: 0, summary: "林远携带青铜钥匙离开小镇，埋下钥匙来历伏笔。" },
+          { sectionIndex: 1, summary: "江岸摆渡人认出青铜钥匙纹路，引出往事线索。" },
+          { sectionIndex: 2, summary: "揭示钥匙属失踪老船长，开启暗阁航海日志。" },
+        ]),
+      },
+    }],
+  }));
+});
+const batchRes = await generateSectionSummaries({
+  kb: segKb,
+  scope: segScope,
+  profile: { baseUrl: batchMock.baseUrl, model: "mock-batch" },
+  resolveSecret: async () => undefined,
+});
+await batchMock.close();
+assert.equal(batchRes.generatedSections, 3);
+assert.equal(batchMock.requests.length, 1, "3 节应合并为 1 次批量请求");
+
+// 4c. 有摘要后 buildBookMap 使用高密度摘要，planSegmentedRead + buildSegmentedReadMessages 三层组装成立
+const mapWithSum = buildBookMap(segKb, segScope);
+assert.equal(mapWithSum.hasSummaries, true);
+assert.ok(mapWithSum.text.includes("失踪老船长"));
+
+const segs = buildVirtualSegments(segKb, segScope, 4000);
+assert.ok(segs.length >= 1);
+const segPlan = await planSegmentedRead(
+  { kb: segKb, embeddingProfileId: "none", rerank: null },
+  segScope,
+  "青铜钥匙是谁的？",
+  { budgetTokens: 16000 },
+);
+assert.equal(segPlan.hasSummaries, true);
+assert.ok(segPlan.segmentChunks.length >= 1);
+const segReg = new CitationRegistry();
+const segCites = segReg.register(segPlan.segmentChunks);
+const scatCites = segReg.register(segPlan.scatteredChunks);
+const segMsgs = buildSegmentedReadMessages({
+  mapText: segPlan.mapText,
+  segmentCitations: segCites,
+  scatteredCitations: scatCites,
+  question: "青铜钥匙是谁的？",
+});
+assert.ok(segMsgs[1].content.includes("全书章节导览"), "第 0 层全书地图应置入稳定前缀");
+assert.ok(!segMsgs[1].content.includes("[1]"), "第 0 层地图不得分配 [N] 编号");
+assert.ok(segMsgs[segMsgs.length - 1].content.includes("【精读连续原文段】"));
+
+// 4d. KnowledgeTools.readSegment（列出目录 + 读取整段）
+const segTools = new KnowledgeTools({ kb: segKb, embeddingProfileId: "none", rerank: null }, segScope);
+const segListRes = segTools.readSegment(-1, 4000);
+assert.ok(segListRes.content[0].text.includes("segment_index=0"));
+const segReadRes = segTools.readSegment(0, 4000);
+assert.ok(segReadRes.structuredContent.locators.length >= 1);
+
+// 4e. HTTP fetch 注入与上下文超限识别
+const origFetch = getFetchImpl();
+let customCalled = false;
+setFetchImpl(async () => {
+  customCalled = true;
+  return new Response("ok");
+});
+await getFetchImpl()("http://example.invalid");
+assert.equal(customCalled, true, "setFetchImpl 注入应生效");
+setFetchImpl(origFetch);
+assert.equal(isContextLengthError(400, "This model's maximum context length is 128000 tokens"), true);
+assert.equal(isContextLengthError(500, "internal server error"), false);
+segKb.close();
+
+console.log("全部测试通过: FTS5 / 同意门禁 / .kbignore / GBK / 增量 / chunker 行号与章切 / 4 工具 / scope 隔离 / 三模式路由 / 全文前缀缓存 / 分段精读与批量地图 / 代理注入 / 对话持久化 / 回归用例 / 位置分桶 / 虚拟锚点 / agent 多轮与降级");

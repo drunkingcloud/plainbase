@@ -1,5 +1,14 @@
-// 结构感知切片：按 Markdown 标题分节，节内按段落打包到目标长度。
+// 结构感知切片：按 Markdown 标题或纯文本章节行分节，节内按段落打包到目标长度。
 // 每片保留精确行号区间与标题路径，这是引用溯源的坐标基础，不可近似。
+export const PLAIN_CHAPTER_RE =
+  /^(?:第[零一二三四五六七八九十百千万两0-9]+[卷部篇章回节集话](?:[\s:：、.\-—]+.*)?|卷[零一二三四五六七八九十0-9]+(?:[\s:：、.\-—]+.*)?|Chapter\s+[0-9IVX]+(?:[\s:：.\-—]+.*)?|Part\s+[0-9IVX]+(?:[\s:：.\-—]+.*)?)$/i;
+
+export function isPlainChapterHeading(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed || trimmed.length > 48) return false;
+  return PLAIN_CHAPTER_RE.test(trimmed);
+}
+
 export interface Chunk {
   heading: string; // 标题路径，如 "架构 > 混合检索"；无标题为空串
   startLine: number; // 1-based，含
@@ -22,13 +31,19 @@ interface Block {
 function splitBlocks(lines: string[]): Block[] {
   const blocks: Block[] = [];
   const headingStack: string[] = [];
+  let plainChapter = "";
   let para: string[] = [];
   let paraStart = 0;
   let inFence = false;
 
+  const currentHeading = () => {
+    const md = headingStack.filter(Boolean).join(" > ");
+    return md || plainChapter;
+  };
+
   const flush = (endLine: number) => {
     if (para.length) {
-      blocks.push({ heading: headingStack.filter(Boolean).join(" > "), startLine: paraStart, endLine, text: para.join("\n") });
+      blocks.push({ heading: currentHeading(), startLine: paraStart, endLine, text: para.join("\n") });
       para = [];
     }
   };
@@ -43,7 +58,16 @@ function splitBlocks(lines: string[]): Block[] {
       const level = headingMatch[1].length;
       headingStack.length = level - 1;
       headingStack[level - 1] = headingMatch[2].trim();
+      plainChapter = "";
       // 标题行本身作为小块并入后续段落的 heading 路径，不单独成片
+      continue;
+    }
+    // 纯文本小说/长文遇章节行强制断片并记录章节标题，确保章节起点始终位于新 chunk 首行。
+    if (!inFence && headingStack.length === 0 && isPlainChapterHeading(line)) {
+      flush(lineNo - 1);
+      plainChapter = line.trim();
+      paraStart = lineNo;
+      para.push(line);
       continue;
     }
     if (line.trim() === "" && !inFence) {

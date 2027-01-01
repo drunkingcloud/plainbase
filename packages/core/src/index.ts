@@ -1,3 +1,4 @@
+export * from "./http.ts";
 export * from "./tokenizer.ts";
 export * from "./vector-math.ts";
 export * from "./encoding.ts";
@@ -12,3 +13,4 @@ export * from "./chat.ts";
 export * from "./agent.ts";
 export * from "./insights.ts";
 export * from "./sections.ts";
+export * from "./segmented.ts";

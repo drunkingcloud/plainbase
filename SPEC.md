@@ -1,7 +1,7 @@
 # PlainotebookLM 规格书（SPEC）
 
 单一事实源：产品行为以本文为准；「为什么」见 `docs/design-decisions.md`，踩坑见 `docs/pitfalls.md`，方向见 `ROADMAP.md`。
-最后核对：2026-12-30（与代码实现逐项对照）。
+最后核对：2027-01-02（与代码实现逐项对照）。
 
 ## 1. 产品定位
 
@@ -44,16 +44,17 @@ embedding / rerank / chat 分别可配，支持 Ollama 本地或硅基流动等 
 - embedding 前缀改变分数标尺，阈值须按「模型 + 前缀」组合分别校准。
 - 无 embedding 模型时检索退化为纯 FTS，不报错。
 
-## 4. 三模式路由（全文直读 / 多步翻书 / 混合检索）
+## 4. 四模式路由（全文直读 / 分段精读 / 多步翻书 / 混合检索）
 
-- 勾选来源的估算 token ≤ `fullReadMaxTokens`（默认 **30000**，设置页可调，填 0 禁用全文直读）→ 全文直读；超过 → 默认进入 **多步翻书（`agentic`）**，不支持 Function Calling 时自动降级为 **混合检索（`retrieval`）**。
-- 保守估算（宁可高估提前切模式，不撑爆上下文）：CJK 字符 1 token/字，其余字符 3 字符/token，另加每行行号标记、段头与文件级开销。
-- 全文拼装：按 chunk 切段覆盖全部行（标题/空行等间隙并入其后一片，不丢行），逐行带 `L<行号>` 标记，段首为 CitationRegistry 分配的 `[N]`；引用单位仍是 chunk，点击跳原文行为与检索模式一致。
-- 文件缺失或 SHA-256 与索引不一致（改过未重扫）→ 退回非全文模式并在界面注明原因，避免引用坐标对不上原文。
-- 多步翻书引擎（`agent.ts`）：复用锁死当前勾选 `scope` 的 4 个只读工具并内置首选全书多词字面扫描工具 `grep_text`、批量精读 `read_source`（`chunk_ids` 最多 12 片）与内存研究台账工具 `record_finding`（外部 MCP 仍严格保持 4 工具契约），最多 10 轮工具调用、累计原文预算 32,000 字符；内置多假设迭代研究协议（第一波主事件穷举 → 第二波反向/间接线索假设扫描 → 跨章因果精读 → `record_finding` 三档台账去重分级：直接实证 / 强推断 / 排除项）；每片已读原文实时注册进 `CitationRegistry` 并带 `[N]` 编号，支持 `AbortSignal` 中断与界面可折叠「翻书轨迹」；若接口返回不支持 `tools` 则自动降级到单轮混合检索。
-- 泛用长文本检索增强：单文件候选超过 `topK` 时按行号做 5–8 个位置桶轮询均衡（Order-Bucket `diversity`）并附带命中分布提示；无 Markdown 标题且超过 20 片的长文件在 `get_outline` 中自动生成等距虚拟导航锚点；`read_source` 的 `neighbor_radius` 上限放宽至 5；可选按需生成泛用「章节导览摘要」（`section_summaries` 表，支持自动识别纯文本常见中英文章节标题、6 点均匀采样 6,000 字生成 3–5 句高信息密度要点，支持弹窗查看/手工修改/强制重生成，文件变更自动失效，受云端同意门禁保护）并在 `get_outline` 优先展示；支持按笔记本配置泛用「术语/译名/别名表」（`notebooks.aliases_json`），检索时自动做同 `scope` FTS 展开。
-- 界面常驻模式徽标：勾选变化即重新估算，显示当前模式（`全文直读` / `多步翻书` / `混合检索`）与估算/上限；每条回答带模式标签。
-- 混合检索管线：向量 + FTS5 bigram 双路召回 → RRF 融合 → 可选 rerank → 位置分桶/多文件均衡 → 邻片扩展 → token 预算拼装；检索片段紧贴当轮用户消息，不破坏 prompt cache 前缀。
+- 有效全文直读预算由 `computeEffectiveFullReadBudget` 动态计算：`min(fullReadMaxTokens, floor(chatContextWindow × 0.75) - systemAndHistory - outputReserveTokens)`（`fullReadMaxTokens = 0` 禁用全文直读；默认 `chatContextWindow = 128000`、`outputReserveTokens = 8192`、`fullReadMaxTokens = 300000`，设置页提供 DeepSeek-V4.1-Flash 1M 等一键预设）。
+- 勾选来源的估算 token ≤ 有效预算 → **全文直读（`full-read`）**；超过 → 默认进入 **分段精读（`segmented`）**；用户在对话顶栏开启「深度翻书」→ **多步翻书（`agentic`）**；全文直读若触发接口 `context_length_exceeded` 自动降级为分段精读；多步翻书若接口不支持 Function Calling 自动降级为 **混合检索（`retrieval`）**。
+- 估算口径：CJK 字符 1 token/字，其余字符 3.8 字符/token，另加每行行号标记、段头与文件级开销。
+- 全文拼装与前缀缓存：文件与切片按路径与行号确定性排序，全文置于系统提示之后的首条 user 消息（后接固定 assistant 确认），历史对话与当轮问题接在末尾，满足 DeepSeek 等 0-token 左前缀缓存规则；流式对话默认请求 `stream_options.include_usage` 并在界面展示缓存命中率（接口不支持时自动无感回退）。
+- 分段精读引擎（`segmented.ts`）：不手动拆文件，运行时沿章节/分节边界动态打包为连续原文段；三层组装为 `[第 0 层] 全书章节导览地图`（置于稳定前缀便于缓存，无 `[N]` 编号，只用于导航不可作证；未生成摘要时自动降级为章节标题+行号目录）+ `[第 1 层] 1–3 个命中最密集的完整连续原文段`（跨全书分散命中自动覆盖首尾段）+ `[第 2 层] 段外高分零散切片及邻片`。
+- 纯文本章切与批量全书地图：`chunker.ts` 对无 Markdown `#` 标题的纯文本小说/长文自动识别「第X章/卷/回/节」「Chapter N」「Part N」并强制断片、写入 `heading`；`sections.ts` 改为读取完整章节内容并按批（每批最多 10 章 / 45,000 字，3 路并发）输出 JSON 数组摘要（含人物状态/伏笔变动，单章超长时分段读完再合并，非 JSON 响应自动单章回退）。
+- 多步翻书引擎（`agent.ts`）：在原有 6 个内置只读工具基础上新增 `read_segment`（查看虚拟分段目录或整段精读，外部 MCP 仍严格保持 4 工具契约），单次工具结果字符预算按模型有效预算动态计算（32,000–120,000 字符）。
+- 网络代理支持：`packages/core/src/http.ts` 提供零依赖 `setFetchImpl` 注入点；桌面端通过独立 `session.fromPartition("persist:api")` 接入 `跟随系统代理` / `自定义代理（HTTP/HTTPS/SOCKS5）` / `直连` 三档配置，「测试连接」实时按表单代理探测连通性。
+- 界面常驻模式徽标：勾选变化或切换「深度翻书」即重新估算，显示当前模式与估算/上限；每条回答带模式标签、精读段数与缓存命中率。
 - 至少勾选 1 篇来源才可提问；勾选为空时禁用提问并提示「请先在左侧勾选至少一个来源文件」（空勾选不得退化为整库全选，防 AI 笔记隔离被击穿）。
 
 ## 5. 引用契约

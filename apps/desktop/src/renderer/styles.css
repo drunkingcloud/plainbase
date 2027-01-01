@@ -112,6 +112,8 @@ dialog menu { display: flex; justify-content: flex-end; gap: 8px; padding: 0; }
 
 #chat-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-bottom: 8px; }
 .header-actions { display: flex; align-items: center; gap: 6px; }
+.deep-toggle { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: #333; cursor: pointer; white-space: nowrap; }
+dialog select { width: 100%; padding: 6px 8px; border: 1px solid #ccc; border-radius: 6px; background: #fff; font: inherit; }
 #history-select {
   max-width: 220px; padding: 5px 8px; border: 1px solid #ccc;
   border-radius: 6px; background: #fff; font: inherit; font-size: 12px;
@@ -155,3 +157,16 @@ dialog textarea {
 .section-card { border: 1px solid #e5e5e0; border-radius: 8px; padding: 8px 10px; margin-bottom: 8px; background: #fafaf8; }
 .section-meta { font-size: 12px; color: #666; margin-bottom: 4px; }
 .section-card textarea { font-size: 12px; line-height: 1.5; background: #fff; }
+#settings-dialog { width: 580px; max-width: 94vw; max-height: 90vh; overflow-y: auto; }
+.settings-group {
+  border: 1px solid #e2e2dc; border-radius: 8px; padding: 10px 12px 6px;
+  margin: 0 0 12px; background: #fafaf8;
+}
+.settings-group legend {
+  font-size: 12px; font-weight: 600; color: #1c2d52; padding: 0 6px;
+}
+.settings-grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.input-with-btn { display: flex; gap: 6px; align-items: center; margin-top: 4px; }
+.input-with-btn input { flex: 1; min-width: 0; margin-top: 0; }
+.input-with-btn button { flex: 0 0 auto; white-space: nowrap; }
+.inline-status { display: block; margin-top: 3px; font-size: 11px; min-height: 0; }

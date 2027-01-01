@@ -2,6 +2,7 @@
 // 外部模型无法通过参数扩大可见范围。返回稳定定位对象，不分配展示引用编号。
 import type { KnowledgeBase } from "./db.ts";
 import { hybridSearchDetailed, type RetrieverDeps } from "./retrieval.ts";
+import { buildVirtualSegments } from "./segmented.ts";
 import type { Scope, SourceLocator } from "./types.ts";
 
 export interface ToolDefinition {
@@ -212,6 +213,52 @@ export class KnowledgeTools {
       return { content: [{ type: "text", text: "指定的 chunk 不存在或不在当前知识库范围内。" }], structuredContent: { locators: [] }, isError: true };
     }
     return ok(formatLocators(locators), { locators });
+  }
+
+  // 内部只读分段工具（不进外部 MCP 4 工具契约，受 this.scope 锁死）：
+  // segmentIndex < 0 时返回分段目录；>= 0 时返回该连续原文段的全部切片。
+  readSegment(segmentIndex?: number, targetSegmentTokens = 24000): ToolResult {
+    const segments = buildVirtualSegments(this.deps.kb, this.scope, targetSegmentTokens);
+    if (!segments.length) {
+      return ok("当前范围内没有可分段的原文。", { segments: [], locators: [] });
+    }
+    if (segmentIndex === undefined || !Number.isInteger(segmentIndex) || segmentIndex < 0) {
+      const list = segments.map((s) => ({
+        segmentIndex: s.segmentIndex,
+        file: s.file,
+        heading: s.heading,
+        startLine: s.startLine,
+        endLine: s.endLine,
+        chunkCount: s.chunks.length,
+        estimatedTokens: s.estimatedTokens,
+      }));
+      const text = [
+        `全书虚拟分段目录（共 ${segments.length} 段，可调用 read_segment(segment_index) 精读整段连续原文）：`,
+        ...list.map(
+          (s) =>
+            `[segment_index=${s.segmentIndex}] ${s.file}${s.heading ? " > " + s.heading : ""} (L${s.startLine}-L${s.endLine}, ${s.chunkCount} 片, 约 ${s.estimatedTokens} tokens)`,
+        ),
+      ].join("\n");
+      return ok(text, { segments: list });
+    }
+    const target = segments[segmentIndex];
+    if (!target) {
+      return {
+        content: [{ type: "text", text: `段号 ${segmentIndex} 越界（有效范围 0-${segments.length - 1}）。` }],
+        structuredContent: { locators: [] },
+        isError: true,
+      };
+    }
+    return ok(formatLocators(target.chunks), {
+      segment: {
+        segmentIndex: target.segmentIndex,
+        file: target.file,
+        heading: target.heading,
+        startLine: target.startLine,
+        endLine: target.endLine,
+      },
+      locators: target.chunks,
+    });
   }
 
   // 无标题长文虚拟分节：某文件大纲只有 1 条且标题为空、切片数 > 20 时，

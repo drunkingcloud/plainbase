@@ -1,5 +1,6 @@
 // 模型提供方适配器：OpenAI 兼容 API（硅基流动等）与 Ollama 本地。
 // Key 不进 core：由调用方通过 secretResolver 按 secretRef 注入（Windows 凭据管理器）。
+import { coreFetch } from "./http.ts";
 import type { EmbeddingProfile, RerankProfile } from "./types.ts";
 
 export type SecretResolver = (secretRef: string) => Promise<string | undefined>;
@@ -14,7 +15,7 @@ async function postJson(url: string, body: unknown, apiKey?: string): Promise<Re
   let lastError: unknown;
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
-      const resp = await fetch(url, {
+      const resp = await coreFetch(url, {
         method: "POST", headers, body: JSON.stringify(body),
         signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       });

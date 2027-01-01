@@ -62,7 +62,7 @@ const throwingKeyring = {
   assert.equal(store.save("sk-mem"), "");
   assert.equal(store.backend, "memory");
 }
-// 5) keyring 正常 save：不产生 config 密文
+// 5) keyring 正常 save：不产生 config 密文；clear 可清除槽位
 {
   const kr = fakeKeyring(null);
   const store = createSecretStore({ keyringEntry: kr, safeStorage: fakeSafe, log: quiet });
@@ -70,5 +70,7 @@ const throwingKeyring = {
   assert.equal(store.save("sk-saved"), "");
   assert.equal(kr.peek(), "sk-saved");
   assert.equal(store.backend, "keyring");
+  assert.equal(store.clear(), "");
+  assert.equal(kr.peek(), null);
 }
 console.log("secret-store tests passed");

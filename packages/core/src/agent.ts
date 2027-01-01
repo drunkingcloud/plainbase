@@ -6,10 +6,12 @@ import {
   sanitizeHistory,
   streamChat,
   type ChatProfileLike,
+  type ChatUsage,
   type Citation,
   type CitationRegistry,
   type SecretResolver,
 } from "./chat.ts";
+import { coreFetch } from "./http.ts";
 import { TOOL_DEFINITIONS, type KnowledgeTools, type ToolResult } from "./tools.ts";
 import type { SourceLocator } from "./types.ts";
 
@@ -35,10 +37,12 @@ export interface AgenticChatOptions {
   citations: CitationRegistry;
   onToken: (token: string) => void;
   onReasoning?: (token: string) => void;
+  onUsage?: (usage: ChatUsage) => void;
   onStep?: (step: AgentStepEvent) => void;
   signal?: AbortSignal;
-  maxSteps?: number; // 工具执行步数预算，默认 4
-  maxToolChars?: number; // 单条工具结果进上下文的字符预算，默认 24000
+  maxSteps?: number; // 工具执行步数预算，默认 10
+  maxToolChars?: number; // 单条工具结果进上下文的字符预算，默认 48000
+  segmentTargetTokens?: number; // read_segment 的目标段大小（token），默认 24000
   fallbackSearch: () => Promise<SourceLocator[]>; // 接口不支持 tool calling 时的降级检索回调
 }
 
@@ -105,7 +109,7 @@ async function chatRound(
   if (apiKey) headers.authorization = `Bearer ${apiKey}`;
   const body: Record<string, unknown> = { model: profile.model, messages, temperature: 0.2, stream: false };
   if (options.tools?.length) body.tools = options.tools;
-  const resp = await fetch(`${profile.baseUrl}/chat/completions`, {
+  const resp = await coreFetch(`${profile.baseUrl}/chat/completions`, {
     method: "POST",
     headers,
     signal: options.signal,
@@ -153,6 +157,10 @@ function describeStep(tool: string, args: Record<string, unknown>): string {
   if (tool === "search_knowledge") {
     const query = String(args.query ?? "").trim();
     return `语义检索「${query.slice(0, 24)}」`;
+  }
+  if (tool === "read_segment") {
+    const idx = Number(args.segment_index);
+    return Number.isInteger(idx) && idx >= 0 ? `精读连续原文段 #${idx}` : "查看分段目录";
   }
   if (tool === "read_source") {
     if (Array.isArray(args.chunk_ids) && args.chunk_ids.length) {
@@ -209,7 +217,8 @@ function extractLocators(result: ToolResult): SourceLocator[] {
 
 export async function runAgenticChat(options: AgenticChatOptions): Promise<AgenticChatResult> {
   const maxSteps = Math.max(1, options.maxSteps ?? 10);
-  const maxToolChars = options.maxToolChars ?? 32000;
+  const maxToolChars = options.maxToolChars ?? 48000;
+  const segmentTargetTokens = options.segmentTargetTokens ?? 24000;
   const ledger: FindingRecord[] = [];
   const openaiTools = [
     {
@@ -262,6 +271,20 @@ export async function runAgenticChat(options: AgenticChatOptions): Promise<Agent
         function: { name: d.name, description: d.description, parameters: d.inputSchema },
       };
     }),
+    {
+      type: "function",
+      function: {
+        name: "read_segment",
+        description: "按章节边界读取整段连续原文（适合追踪跨章长剧情/人物变化）。省略 segment_index 或传 -1 可查看全书分段目录；传 0, 1, 2... 精读对应整段原文。",
+        parameters: {
+          type: "object",
+          properties: {
+            segment_index: { type: "integer", description: "分段序号（0 起）；省略或 -1 返回分段目录" },
+          },
+          additionalProperties: false,
+        },
+      },
+    },
     {
       type: "function",
       function: {
@@ -319,6 +342,9 @@ export async function runAgenticChat(options: AgenticChatOptions): Promise<Agent
           Array.isArray(args.terms) ? args.terms.map(String) : [],
           typeof args.limit === "number" ? args.limit : 40,
         );
+      } else if (name === "read_segment") {
+        const segIdx = typeof args.segment_index === "number" ? args.segment_index : undefined;
+        result = options.tools.readSegment(segIdx, segmentTargetTokens);
       } else if (name === "record_finding") {
         const location = String(args.location ?? "").trim() || `条目#${ledger.length + 1}`;
         const rawGrade = String(args.grade ?? "");
@@ -368,6 +394,7 @@ export async function runAgenticChat(options: AgenticChatOptions): Promise<Agent
       const answer = await streamChat(options.profile, options.resolveSecret, messages, options.onToken, {
         signal: options.signal,
         onReasoning: options.onReasoning,
+        onUsage: options.onUsage,
       });
       return { answer, mode: "agentic", steps };
     }

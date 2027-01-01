@@ -1,6 +1,6 @@
 // Electron 主进程：进程内直调 core（一库三入口的 GUI 入口）。
 // API Key 优先存系统凭据管理器（@napi-rs/keyring），不可用时回退 safeStorage 加密落盘。
-import { app, BrowserWindow, dialog, ipcMain, Menu, safeStorage, shell } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, Menu, net, safeStorage, session, shell } from "electron";
 import updaterPkg from "electron-updater";
 import {
   readFileSync, writeFileSync, existsSync, mkdirSync, appendFileSync,
@@ -9,7 +9,10 @@ import {
 import { createHash, randomBytes } from "node:crypto";
 import { basename, extname, join, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
-import { createSecretStore, loadKeyringEntry } from "./secret-store.mjs";
+import {
+  createSecretStore, loadKeyringEntry,
+  EMBED_KEYRING_ACCOUNT, RERANK_KEYRING_ACCOUNT,
+} from "./secret-store.mjs";
 import { createUpdater } from "./updater.mjs";
 import { createLiveBridge } from "./bridge.mjs";
 
@@ -21,21 +24,36 @@ const coreEntry = app.isPackaged
 const {
   KnowledgeBase, scanNotebook, hybridSearch, createEmbedder, createReranker,
   CitationRegistry, buildGroundedMessages, buildFullReadMessages,
-  estimateFullReadTokens, decideChatMode, decodeText, normalizeNewlines,
-  parseCitationNumbers, streamChat, generateInsight, saveAnswerAsNote,
-  KnowledgeTools, runAgenticChat, generateSectionSummaries,
-  parseAliasGroups, formatAliasGroups,
+  buildSegmentedReadMessages, planSegmentedRead, sortFullReadFiles,
+  computeEffectiveFullReadBudget, estimateFullReadTokens, decideChatMode,
+  decodeText, normalizeNewlines, parseCitationNumbers, streamChat,
+  generateInsight, saveAnswerAsNote, KnowledgeTools, runAgenticChat,
+  generateSectionSummaries, parseAliasGroups, formatAliasGroups,
+  setFetchImpl, coreFetch,
 } = await import(pathToFileURL(coreEntry).href);
 
 const DEFAULT_CONFIG = {
   activeNotebookId: "",
   notebookPath: "",
+  // 对话模型（Chat）主连接；保留 baseUrl 字段名兼容历史配置
   baseUrl: "https://api.siliconflow.cn/v1",
-  embedModel: "Qwen/Qwen3-Embedding-0.6B",
-  rerankModel: "Qwen/Qwen3-Reranker-0.6B",
   chatModel: "Qwen/Qwen3-32B",
-  // 全文直读阈值（估算 token）；勾选来源不超过它就整篇进上下文，0 = 禁用
-  fullReadMaxTokens: 30000,
+  // 向量模型（Embedding）独立连接；embedBaseUrl 留空时复用 Chat Base URL
+  embedBaseUrl: "",
+  embedModel: "Qwen/Qwen3-Embedding-0.6B",
+  embedDirect: false,
+  // 重排模型（Rerank）独立连接；rerankBaseUrl 留空时依次复用 Embedding -> Chat Base URL
+  rerankBaseUrl: "",
+  rerankModel: "Qwen/Qwen3-Reranker-0.6B",
+  rerankDirect: false,
+  // 模型上下文窗口与单轮输出预留（用于动态计算有效全文直读预算）
+  chatContextWindow: 128000,
+  outputReserveTokens: 8192,
+  // 全文直读有效上限（估算 token，0 = 禁用；实际预算取 min(此值, 模型上下文预算)）
+  fullReadMaxTokens: 300000,
+  // 网络代理：system = 跟随系统代理，custom = 自定义代理地址，direct = 直连
+  proxyMode: "system",
+  proxyUrl: "",
   cloudConsent: false,
   autoCheckUpdates: true,
 };
@@ -44,7 +62,92 @@ let win;
 let kb;
 let updater;
 let bridge;
+let apiSession = null;
+let directSession = null;
+let proxyRouting = {
+  chatBaseUrl: "",
+  embedBaseUrl: "",
+  rerankBaseUrl: "",
+  embedDirect: false,
+  rerankDirect: false,
+};
 const runtimeLogs = [];
+
+function cleanBaseUrl(url) {
+  return String(url ?? "").trim().replace(/\/+$/, "");
+}
+
+function sameUrlOrigin(a, b) {
+  try {
+    return new URL(a).origin === new URL(b).origin;
+  } catch {
+    return cleanBaseUrl(a) === cleanBaseUrl(b);
+  }
+}
+
+function shouldUseDirectFetch(input) {
+  const url = typeof input === "string"
+    ? input
+    : (input instanceof URL ? input.href : String(input?.url ?? ""));
+  if (!url) return false;
+  if (isLocalUrl(url)) return true;
+  if (proxyRouting.embedDirect) {
+    if (proxyRouting.embedBaseUrl && proxyRouting.embedBaseUrl !== proxyRouting.chatBaseUrl && url.startsWith(proxyRouting.embedBaseUrl)) {
+      return true;
+    }
+    if (url.endsWith("/embeddings") || url.endsWith("/api/embed")) return true;
+  }
+  if (proxyRouting.rerankDirect) {
+    if (proxyRouting.rerankBaseUrl && proxyRouting.rerankBaseUrl !== proxyRouting.chatBaseUrl && url.startsWith(proxyRouting.rerankBaseUrl)) {
+      return true;
+    }
+    if (url.endsWith("/rerank")) return true;
+  }
+  return false;
+}
+
+async function applyProxyConfig(proxyMode, proxyUrl, routing = config) {
+  const mode = proxyMode === "custom" || proxyMode === "direct" ? proxyMode : "system";
+  const cleanedUrl = String(proxyUrl ?? "").trim();
+  if (!apiSession) {
+    apiSession = session.fromPartition("persist:api");
+  }
+  if (!directSession) {
+    directSession = session.fromPartition("persist:api-direct");
+    await directSession.setProxy({ mode: "direct" });
+  }
+  if (mode === "direct") {
+    await apiSession.setProxy({ mode: "direct" });
+  } else if (mode === "custom" && cleanedUrl) {
+    await apiSession.setProxy({
+      mode: "fixed_servers",
+      proxyRules: cleanedUrl,
+      proxyBypassRules: "localhost,127.0.0.1,<local>",
+    });
+  } else {
+    await apiSession.setProxy({ mode: "system" });
+  }
+  const chatBaseUrl = cleanBaseUrl(routing?.baseUrl);
+  const embedBaseUrl = cleanBaseUrl(routing?.embedBaseUrl) || chatBaseUrl;
+  const rerankBaseUrl = cleanBaseUrl(routing?.rerankBaseUrl) || embedBaseUrl;
+  proxyRouting = {
+    chatBaseUrl,
+    embedBaseUrl,
+    rerankBaseUrl,
+    embedDirect: Boolean(routing?.embedDirect),
+    rerankDirect: Boolean(routing?.rerankDirect),
+  };
+  if (typeof apiSession.fetch === "function") {
+    setFetchImpl((input, init) => {
+      const target = shouldUseDirectFetch(input) && typeof directSession?.fetch === "function"
+        ? directSession
+        : apiSession;
+      return target.fetch(input, init);
+    });
+  } else if (typeof net?.fetch === "function") {
+    setFetchImpl((input, init) => net.fetch(input, init));
+  }
+}
 const pendingBridgeCalls = new Map();
 let bridgeSeq = 0;
 
@@ -67,9 +170,15 @@ function callRenderer(action, payload = {}) {
 }
 let config = { ...DEFAULT_CONFIG };
 let apiKey = process.env.KB_API_KEY ?? "";
+let embedApiKey = process.env.KB_EMBED_API_KEY ?? "";
+let rerankApiKey = process.env.KB_RERANK_API_KEY ?? "";
 const secretStore = createSecretStore({ keyringEntry: loadKeyringEntry(), safeStorage });
+const embedSecretStore = createSecretStore({ keyringEntry: loadKeyringEntry(console, EMBED_KEYRING_ACCOUNT), safeStorage });
+const rerankSecretStore = createSecretStore({ keyringEntry: loadKeyringEntry(console, RERANK_KEYRING_ACCOUNT), safeStorage });
 // 旧版 safeStorage 密文（base64）；keyring 可用时迁移后清空，仅回退模式保留
 let legacyKeyEncrypted = "";
+let legacyEmbedKeyEncrypted = "";
+let legacyRerankKeyEncrypted = "";
 
 function configPath() { return join(app.getPath("userData"), "config.json"); }
 function logPath() { return join(app.getPath("userData"), "plainotebooklm.log"); }
@@ -90,23 +199,56 @@ function loadConfig() {
     config = { ...DEFAULT_CONFIG, ...saved.config };
   } catch { /* 首次启动无配置 */ }
   legacyKeyEncrypted = saved?.keyEncrypted ?? "";
+  legacyEmbedKeyEncrypted = saved?.embedKeyEncrypted ?? "";
+  legacyRerankKeyEncrypted = saved?.rerankKeyEncrypted ?? "";
+  let dirty = false;
+
   if (apiKey) { // 环境变量优先（开发期），不触碰已存凭据
     secretStore.markEnv();
-    return;
+  } else {
+    const loaded = secretStore.load(legacyKeyEncrypted);
+    apiKey = loaded.apiKey;
+    if (loaded.legacyEncrypted !== legacyKeyEncrypted) {
+      legacyKeyEncrypted = loaded.legacyEncrypted;
+      dirty = true;
+    }
   }
-  const loaded = secretStore.load(legacyKeyEncrypted);
-  apiKey = loaded.apiKey;
-  if (loaded.legacyEncrypted !== legacyKeyEncrypted) {
-    legacyKeyEncrypted = loaded.legacyEncrypted;
-    saveConfig(); // 迁移到凭据管理器后清掉 config 里的旧密文
+
+  if (embedApiKey) {
+    embedSecretStore.markEnv();
+  } else {
+    const loaded = embedSecretStore.load(legacyEmbedKeyEncrypted);
+    embedApiKey = loaded.apiKey;
+    if (loaded.legacyEncrypted !== legacyEmbedKeyEncrypted) {
+      legacyEmbedKeyEncrypted = loaded.legacyEncrypted;
+      dirty = true;
+    }
   }
+
+  if (rerankApiKey) {
+    rerankSecretStore.markEnv();
+  } else {
+    const loaded = rerankSecretStore.load(legacyRerankKeyEncrypted);
+    rerankApiKey = loaded.apiKey;
+    if (loaded.legacyEncrypted !== legacyRerankKeyEncrypted) {
+      legacyRerankKeyEncrypted = loaded.legacyEncrypted;
+      dirty = true;
+    }
+  }
+
+  if (dirty) saveConfig(); // 迁移到凭据管理器后清掉 config 里的旧密文
   console.info(`[secret-store] 后端=${secretStore.backend}，${secretStore.note}`);
 }
 
 function saveConfig() {
   mkdirSync(app.getPath("userData"), { recursive: true });
-  // config.json 只存非敏感配置；keyEncrypted 仅在 safeStorage 回退模式下非空（密文）
-  writeFileSync(configPath(), JSON.stringify({ config, keyEncrypted: legacyKeyEncrypted }, null, 2));
+  // config.json 只存非敏感配置；*Encrypted 仅在 safeStorage 回退模式下非空（密文）
+  writeFileSync(configPath(), JSON.stringify({
+    config,
+    keyEncrypted: legacyKeyEncrypted,
+    embedKeyEncrypted: legacyEmbedKeyEncrypted,
+    rerankKeyEncrypted: legacyRerankKeyEncrypted,
+  }, null, 2));
 }
 
 const activeChats = new Map();
@@ -235,26 +377,246 @@ function isLocalUrl(url) {
   }
 }
 
-function assertCloudConsent() {
-  if (!isLocalUrl(config.baseUrl) && !config.cloudConsent) {
+function resolveConnection(role, cfg = config, keys = {}) {
+  const chatUrl = cleanBaseUrl(cfg.baseUrl);
+  const embedUrlRaw = cleanBaseUrl(cfg.embedBaseUrl);
+  const rerankUrlRaw = cleanBaseUrl(cfg.rerankBaseUrl);
+
+  const chatKey = keys.chatKey !== undefined ? keys.chatKey : apiKey;
+  const embedKeyOwn = keys.embedKey !== undefined ? keys.embedKey : embedApiKey;
+  const rerankKeyOwn = keys.rerankKey !== undefined ? keys.rerankKey : rerankApiKey;
+
+  if (role === "chat") {
+    return { baseUrl: chatUrl, apiKey: chatKey || "", direct: false, isLocal: isLocalUrl(chatUrl) };
+  }
+  if (role === "embedding") {
+    const baseUrl = embedUrlRaw || chatUrl;
+    const isLocal = isLocalUrl(baseUrl);
+    // 仅当未填独立 URL 或与 Chat 同源时才复用 Chat Key，防止把 Chat Key 泄露到第三方域名
+    const sameOriginAsChat = !embedUrlRaw || sameUrlOrigin(embedUrlRaw, chatUrl);
+    const effectiveKey = isLocal ? "" : (embedKeyOwn || (sameOriginAsChat ? chatKey : ""));
+    return { baseUrl, apiKey: effectiveKey || "", direct: Boolean(cfg.embedDirect), isLocal };
+  }
+  if (role === "rerank") {
+    const baseUrl = rerankUrlRaw || embedUrlRaw || chatUrl;
+    const isLocal = isLocalUrl(baseUrl);
+    let effectiveKey = "";
+    if (!isLocal) {
+      if (rerankKeyOwn) {
+        effectiveKey = rerankKeyOwn;
+      } else if (embedUrlRaw && (!rerankUrlRaw || sameUrlOrigin(rerankUrlRaw, embedUrlRaw))) {
+        effectiveKey = embedKeyOwn || (sameUrlOrigin(embedUrlRaw, chatUrl) ? chatKey : "");
+      } else if (!rerankUrlRaw || sameUrlOrigin(rerankUrlRaw, chatUrl)) {
+        effectiveKey = chatKey;
+      }
+    }
+    return { baseUrl, apiKey: effectiveKey || "", direct: Boolean(cfg.rerankDirect), isLocal };
+  }
+  return { baseUrl: chatUrl, apiKey: chatKey || "", direct: false, isLocal: isLocalUrl(chatUrl) };
+}
+
+function assertCloudConsent(role = "chat") {
+  const conn = resolveConnection(role);
+  if (!conn.isLocal && !config.cloudConsent) {
     throw new Error("当前使用云端 API，请先在「模型设置」中勾选同意将笔记内容发送至云端接口。");
   }
 }
 
 function modelDeps() {
-  const resolveSecret = async () => apiKey || undefined;
-  const local = isLocalUrl(config.baseUrl);
-  const embed = config.embedModel
+  const chatConn = resolveConnection("chat");
+  const embedConn = resolveConnection("embedding");
+  const rerankConn = resolveConnection("rerank");
+  const resolveSecret = async (ref) => {
+    if (ref === "embed") return embedConn.apiKey || undefined;
+    if (ref === "rerank") return rerankConn.apiKey || undefined;
+    return chatConn.apiKey || undefined;
+  };
+  const embed = config.embedModel && embedConn.baseUrl
     ? createEmbedder({
-        id: "embed", provider: local ? "ollama" : "openai-compatible",
-        baseUrl: config.baseUrl, model: config.embedModel, secretRef: "main",
-        dimensions: 0, batchSize: 32, queryPrefix: "", documentPrefix: "", isLocal: local,
+        id: "embed", provider: embedConn.isLocal ? "ollama" : "openai-compatible",
+        baseUrl: embedConn.baseUrl, model: config.embedModel, secretRef: "embed",
+        dimensions: 0, batchSize: 32, queryPrefix: "", documentPrefix: "", isLocal: embedConn.isLocal,
       }, resolveSecret)
     : undefined;
-  const rerank = config.rerankModel && !local
-    ? createReranker({ enabled: true, baseUrl: config.baseUrl, model: config.rerankModel, secretRef: "main" }, resolveSecret)
+  const rerank = config.rerankModel && rerankConn.baseUrl && !rerankConn.isLocal
+    ? createReranker({
+        enabled: true, baseUrl: rerankConn.baseUrl, model: config.rerankModel, secretRef: "rerank",
+      }, resolveSecret)
     : null;
-  return { kb, embeddingProfileId: config.embedModel || "none", embed, rerank, isLocal: local, resolveSecret };
+  return {
+    kb,
+    embeddingProfileId: config.embedModel || "none",
+    embed,
+    rerank,
+    isLocal: embedConn.isLocal,
+    chatBaseUrl: chatConn.baseUrl,
+    resolveSecret,
+  };
+}
+
+function rankModelsForRole(ids, role) {
+  const unique = [...new Set(ids.map((s) => String(s ?? "").trim()).filter(Boolean))];
+  const isEmbed = (id) => /(?:embed|bge-(?:m3|large|base|small)|e5-|gte-|nomic|text-embedding)/i.test(id) && !/rerank/i.test(id);
+  const isRerank = (id) => /rerank/i.test(id);
+  const score = (id) => {
+    if (role === "embedding") return isEmbed(id) ? 0 : (isRerank(id) ? 2 : 1);
+    if (role === "rerank") return isRerank(id) ? 0 : (isEmbed(id) ? 2 : 1);
+    return (!isEmbed(id) && !isRerank(id)) ? 0 : 1;
+  };
+  unique.sort((a, b) => score(a) - score(b) || a.localeCompare(b));
+  const recommendedCount = unique.filter((id) => score(id) === 0).length;
+  return { models: unique, recommendedCount };
+}
+
+function inferModelContextWindow(modelId) {
+  const id = String(modelId ?? "").trim().toLowerCase();
+  if (!id) return null;
+  if (/deepseek[-_/]?(?:v?4|flash)/i.test(id)) return 1000000;
+  if (/deepseek[-_/]?(?:chat|reasoner|v3|r1)/i.test(id)) return 128000;
+  if (/gemini[-_/]?(?:2\.5|2\.0|1\.5)/i.test(id)) return 1000000;
+  if (/gpt-4\.1/i.test(id)) return 1000000;
+  if (/(?:gpt-4o|gpt-4-turbo|(?:^|[/:_-])o[134](?:$|[-_/]))/i.test(id)) return 128000;
+  if (/claude[-_/]?(?:3|4|sonnet|opus|haiku)/i.test(id)) return 200000;
+  if (/(?:qwen3|qwen2\.5|qwq)/i.test(id)) return 128000;
+  if (/(?:glm-4|kimi|llama-3\.[123]|llama-4)/i.test(id)) return 128000;
+  const mMatch = id.match(/(?:^|[-_/])(\d+)m(?:$|[-_/])/i);
+  if (mMatch) {
+    const n = Number(mMatch[1]);
+    if (n >= 1 && n <= 4) return n * 1000000;
+  }
+  const kMatch = id.match(/(?:^|[-_/])(\d+)k(?:$|[-_/])/i);
+  if (kMatch) {
+    const n = Number(kMatch[1]);
+    if (n >= 4 && n <= 2000) return n * 1000;
+  }
+  return null;
+}
+
+function suggestChatBudget(contextWindow, maxOutputTokens = null) {
+  const cw = Math.max(4096, Math.floor(Number(contextWindow) || 0));
+  const reserveCap = cw < 16384
+    ? Math.max(1024, Math.floor((cw * 0.25) / 512) * 512)
+    : 8192;
+  const outputReserveTokens = maxOutputTokens && maxOutputTokens > 0
+    ? Math.max(1024, Math.min(reserveCap, Math.floor(Number(maxOutputTokens))))
+    : reserveCap;
+  const usable = Math.max(4000, Math.floor(cw * 0.75) - outputReserveTokens);
+  const step = usable >= 100000 ? 10000 : (usable >= 20000 ? 5000 : 2000);
+  const fullReadMaxTokens = Math.min(300000, Math.max(4000, Math.floor(usable / step) * step));
+  return { contextWindow: cw, outputReserveTokens, fullReadMaxTokens };
+}
+
+function extractApiModelMeta(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const cwCandidates = [
+    raw.context_length,
+    raw.max_model_len,
+    raw.context_window,
+    raw.max_context_length,
+    raw.input_token_limit,
+    raw.top_provider?.context_length,
+  ];
+  const cw = cwCandidates.map(Number).find((v) => Number.isFinite(v) && v >= 2048);
+  if (!cw) return null;
+  const outCandidates = [
+    raw.max_output_tokens,
+    raw.output_token_limit,
+    raw.top_provider?.max_completion_tokens,
+  ];
+  const maxOut = outCandidates.map(Number).find((v) => Number.isFinite(v) && v >= 512) ?? null;
+  return { ...suggestChatBudget(cw, maxOut), source: "api" };
+}
+
+function buildModelMetaMap(ids, rawById, role) {
+  if (role !== "chat") return {};
+  const meta = {};
+  for (const id of ids) {
+    const fromApi = extractApiModelMeta(rawById.get(id));
+    if (fromApi) {
+      meta[id] = fromApi;
+      continue;
+    }
+    const inferred = inferModelContextWindow(id);
+    if (inferred) {
+      meta[id] = { ...suggestChatBudget(inferred), source: "heuristic" };
+    }
+  }
+  return meta;
+}
+
+async function fetchOllamaModelContext(conn, modelId) {
+  const fetcher = typeof directSession?.fetch === "function"
+    ? (input, init) => directSession.fetch(input, init)
+    : coreFetch;
+  const root = conn.baseUrl.replace(/\/v1$/i, "");
+  const res = await fetcher(`${root}/api/show`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ name: modelId }),
+    signal: AbortSignal.timeout(8000),
+  });
+  if (!res.ok) return null;
+  const json = await res.json();
+  const info = json?.model_info ?? {};
+  for (const [k, v] of Object.entries(info)) {
+    if (k.endsWith(".context_length") && Number.isFinite(Number(v)) && Number(v) >= 2048) {
+      return { ...suggestChatBudget(Number(v)), source: "ollama" };
+    }
+  }
+  return null;
+}
+
+async function fetchModelsFromEndpoint(conn, role) {
+  const fetcher = conn.direct && typeof directSession?.fetch === "function"
+    ? (input, init) => directSession.fetch(input, init)
+    : (typeof apiSession?.fetch === "function" ? (input, init) => apiSession.fetch(input, init) : coreFetch);
+
+  const tryOpenAiModels = async () => {
+    const headers = {};
+    if (!conn.isLocal && conn.apiKey) headers.authorization = `Bearer ${conn.apiKey}`;
+    const res = await fetcher(`${conn.baseUrl}/models`, {
+      method: "GET", headers, signal: AbortSignal.timeout(15000),
+    });
+    if (!res.ok) {
+      const text = await res.text().catch(() => "");
+      throw new Error(`HTTP ${res.status}${text ? `: ${text.slice(0, 140)}` : ""}`);
+    }
+    const json = await res.json();
+    const rawItems = Array.isArray(json?.data)
+      ? json.data
+      : (Array.isArray(json?.models) ? json.models : []);
+    const rawById = new Map();
+    const list = [];
+    for (const item of rawItems) {
+      const id = String(item?.id ?? item?.name ?? "").trim();
+      if (!id) continue;
+      list.push(id);
+      rawById.set(id, item);
+    }
+    const ranked = rankModelsForRole(list, role);
+    return { ...ranked, modelMeta: buildModelMetaMap(ranked.models, rawById, role) };
+  };
+
+  const tryOllamaTags = async () => {
+    const root = conn.baseUrl.replace(/\/v1$/i, "");
+    const res = await fetcher(`${root}/api/tags`, {
+      method: "GET", signal: AbortSignal.timeout(10000),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const json = await res.json();
+    const list = Array.isArray(json?.models) ? json.models.map((m) => m?.name ?? m?.model) : [];
+    const ranked = rankModelsForRole(list, role);
+    return { ...ranked, modelMeta: buildModelMetaMap(ranked.models, new Map(), role) };
+  };
+
+  if (conn.isLocal) {
+    try {
+      const r = await tryOllamaTags();
+      if (r.models.length > 0) return r;
+    } catch { /* 退回 OpenAI 兼容 /models（如 LM Studio / vLLM） */ }
+    return tryOpenAiModels();
+  }
+  return tryOpenAiModels();
 }
 
 async function scanCurrent() {
@@ -277,15 +639,26 @@ async function scanCurrent() {
 }
 
 
-// 双模式路由：估算勾选来源全文 token，决定全文直读还是混合检索。
-// 字符数明显超阈值（按最乐观 4 字符/token 也装不下）时不读盘直接判检索；
-// 文件缺失或内容已变（sha 与索引不一致）时退回检索，避免引用坐标对不上原文。
-function planChatMode(scope) {
-  const threshold = Number(config.fullReadMaxTokens) || 0;
+// 三模式路由：全文直读 / 分段精读 / 多步翻书（深度模式）。
+// 勾选来源不超过有效全文预算时走全文直读；超过时默认走分段精读（全书地图 + 连续原文段 + 零散切片）；
+// 用户勾选「深度翻书」时走多步翻书（agentic）。文件缺失或 sha 不一致时退回分段精读。
+function getEffectiveFullReadBudget() {
+  return computeEffectiveFullReadBudget({
+    contextWindow: Number(config.chatContextWindow) || 128000,
+    outputReserveTokens: Number(config.outputReserveTokens) || 8192,
+    fullReadMaxTokens: Number(config.fullReadMaxTokens),
+  });
+}
+
+function planChatMode(scope, deepMode = false) {
+  const threshold = getEffectiveFullReadBudget();
   const files = kb.listFiles(scope);
   const totalChars = files.reduce((s, f) => s + f.charCount, 0);
-  if (!files.length || threshold <= 0 || totalChars > threshold * 4) {
+  if (deepMode) {
     return { mode: "agentic", estimatedTokens: null, threshold, fullReadFiles: null };
+  }
+  if (!files.length || threshold <= 0 || totalChars > threshold * 4.2) {
+    return { mode: "segmented", estimatedTokens: null, threshold, fullReadFiles: null };
   }
   const chunks = kb.listChunks(scope);
   const chunksByFile = new Map();
@@ -300,10 +673,10 @@ function planChatMode(scope) {
     try {
       bytes = readFileSync(join(activeNotebookPath(), file.relPath));
     } catch {
-      return { mode: "agentic", estimatedTokens: null, threshold, fullReadFiles: null, reason: "来源文件读取失败" };
+      return { mode: "segmented", estimatedTokens: null, threshold, fullReadFiles: null, reason: "来源文件读取失败" };
     }
     if (createHash("sha256").update(bytes).digest("hex") !== file.sha256) {
-      return { mode: "agentic", estimatedTokens: null, threshold, fullReadFiles: null, reason: "来源文件已变更，请重新扫描" };
+      return { mode: "segmented", estimatedTokens: null, threshold, fullReadFiles: null, reason: "来源文件已变更，请重新扫描" };
     }
     fullReadFiles.push({
       relPath: file.relPath,
@@ -311,9 +684,10 @@ function planChatMode(scope) {
       chunks: chunksByFile.get(file.relPath) ?? [],
     });
   }
-  const estimatedTokens = estimateFullReadTokens(fullReadFiles);
-  const mode = decideChatMode(estimatedTokens, threshold) === "full-read" ? "full-read" : "agentic";
-  return { mode, estimatedTokens, threshold, fullReadFiles: mode === "full-read" ? fullReadFiles : null };
+  const sorted = sortFullReadFiles(fullReadFiles);
+  const estimatedTokens = estimateFullReadTokens(sorted);
+  const mode = decideChatMode(estimatedTokens, threshold, "segmented");
+  return { mode, estimatedTokens, threshold, fullReadFiles: mode === "full-read" ? sorted : null };
 }
 
 function registerIpc() {
@@ -325,94 +699,201 @@ function registerIpc() {
       activeNotebookId: id,
       notebookPath: rootPath,
       activeNotebookManaged: isManagedPath(rootPath),
-      hasKey: Boolean(apiKey), fts5: kb.assertFts5(),
+      hasKey: Boolean(apiKey),
+      hasEmbedKey: Boolean(embedApiKey),
+      hasRerankKey: Boolean(rerankApiKey),
+      fts5: kb.assertFts5(),
       secretBackend: secretStore.backend, secretNote: secretStore.note,
       aliasesText: formatAliasGroups(kb.getNotebookAliases(id)),
     };
   };
   ipcMain.handle("config:get", configView);
-  ipcMain.handle("config:set", (_e, next) => {
-    const { apiKey: newKey, aliasesText, ...rest } = next;
+  ipcMain.handle("config:set", async (_e, next) => {
+    const {
+      apiKey: newKey,
+      embedApiKey: newEmbedKey,
+      rerankApiKey: newRerankKey,
+      clearEmbedKey,
+      clearRerankKey,
+      aliasesText,
+      ...rest
+    } = next;
     config = { ...config, ...rest };
     if (typeof newKey === "string" && newKey) {
       apiKey = newKey;
       legacyKeyEncrypted = secretStore.save(newKey);
     }
+    if (clearEmbedKey) {
+      embedApiKey = "";
+      legacyEmbedKeyEncrypted = embedSecretStore.clear();
+    } else if (typeof newEmbedKey === "string" && newEmbedKey) {
+      embedApiKey = newEmbedKey;
+      legacyEmbedKeyEncrypted = embedSecretStore.save(newEmbedKey);
+    }
+    if (clearRerankKey) {
+      rerankApiKey = "";
+      legacyRerankKeyEncrypted = rerankSecretStore.clear();
+    } else if (typeof newRerankKey === "string" && newRerankKey) {
+      rerankApiKey = newRerankKey;
+      legacyRerankKeyEncrypted = rerankSecretStore.save(newRerankKey);
+    }
     if (typeof aliasesText === "string") {
       kb.setNotebookAliases(notebookId(), parseAliasGroups(aliasesText));
     }
+    await applyProxyConfig(config.proxyMode, config.proxyUrl, config);
     saveConfig();
     return configView();
   });
+  ipcMain.handle("models:list", async (_e, draft = {}) => {
+    const role = draft.role === "embedding" || draft.role === "rerank" ? draft.role : "chat";
+    const draftCfg = {
+      ...config,
+      baseUrl: draft.baseUrl ?? config.baseUrl,
+      embedBaseUrl: draft.embedBaseUrl ?? config.embedBaseUrl,
+      embedDirect: draft.embedDirect ?? config.embedDirect,
+      rerankBaseUrl: draft.rerankBaseUrl ?? config.rerankBaseUrl,
+      rerankDirect: draft.rerankDirect ?? config.rerankDirect,
+    };
+    const draftKeys = {
+      chatKey: String(draft.apiKey ?? "").trim() || apiKey || "",
+      embedKey: draft.clearEmbedKey ? "" : (String(draft.embedApiKey ?? "").trim() || embedApiKey || ""),
+      rerankKey: draft.clearRerankKey ? "" : (String(draft.rerankApiKey ?? "").trim() || rerankApiKey || ""),
+    };
+    const conn = resolveConnection(role, draftCfg, draftKeys);
+    if (!conn.baseUrl) {
+      return { ok: false, models: [], error: "请先填写对应的 Base URL" };
+    }
+    const draftProxyMode = draft.proxyMode ?? config.proxyMode;
+    const draftProxyUrl = draft.proxyUrl ?? config.proxyUrl;
+    await applyProxyConfig(draftProxyMode, draftProxyUrl, draftCfg);
+    try {
+      const { models, recommendedCount, modelMeta } = await fetchModelsFromEndpoint(conn, role);
+      return { ok: true, models, total: models.length, recommendedCount, modelMeta, baseUrl: conn.baseUrl };
+    } catch (err) {
+      return { ok: false, models: [], error: String(err?.message ?? err).slice(0, 180) };
+    } finally {
+      await applyProxyConfig(config.proxyMode, config.proxyUrl, config);
+    }
+  });
+  ipcMain.handle("models:inspect", async (_e, draft = {}) => {
+    const model = String(draft.model ?? "").trim();
+    if (!model) return { ok: true, detected: false };
+    const draftCfg = { ...config, baseUrl: draft.baseUrl ?? config.baseUrl };
+    const conn = resolveConnection("chat", draftCfg, {
+      chatKey: String(draft.apiKey ?? "").trim() || apiKey || "",
+    });
+    if (conn.isLocal && conn.baseUrl) {
+      try {
+        const ollamaMeta = await fetchOllamaModelContext(conn, model);
+        if (ollamaMeta) return { ok: true, detected: true, ...ollamaMeta };
+      } catch { /* 忽略，继续走模型名推算 */ }
+    }
+    const inferred = inferModelContextWindow(model);
+    if (inferred) {
+      return { ok: true, detected: true, ...suggestChatBudget(inferred), source: "heuristic" };
+    }
+    return { ok: true, detected: false };
+  });
   ipcMain.handle("config:test", async (_e, draft = {}) => {
-    const baseUrl = String(draft.baseUrl ?? config.baseUrl ?? "").trim().replace(/\/+$/, "");
+    const draftCfg = {
+      ...config,
+      baseUrl: draft.baseUrl ?? config.baseUrl,
+      embedBaseUrl: draft.embedBaseUrl ?? config.embedBaseUrl,
+      embedDirect: draft.embedDirect ?? config.embedDirect,
+      rerankBaseUrl: draft.rerankBaseUrl ?? config.rerankBaseUrl,
+      rerankDirect: draft.rerankDirect ?? config.rerankDirect,
+    };
     const embedModel = String(draft.embedModel ?? "").trim();
     const rerankModel = String(draft.rerankModel ?? "").trim();
     const chatModel = String(draft.chatModel ?? "").trim();
-    const draftKey = String(draft.apiKey ?? "").trim();
-    const effectiveKey = draftKey || apiKey || "";
-    const local = isLocalUrl(baseUrl);
-    const resolveSecret = async () => effectiveKey || undefined;
-    if (!baseUrl) {
-      return { ok: false, results: [{ slot: "api", ok: false, ms: 0, detail: "请先填写 API Base URL" }] };
-    }
-    const runProbe = async (slot, fn) => {
-      const start = Date.now();
-      try {
-        const detail = await fn();
-        return { slot, ok: true, ms: Date.now() - start, detail };
-      } catch (err) {
-        const msg = String(err?.message ?? err).slice(0, 180);
-        return { slot, ok: false, ms: Date.now() - start, detail: msg };
-      }
+    const draftKeys = {
+      chatKey: String(draft.apiKey ?? "").trim() || apiKey || "",
+      embedKey: draft.clearEmbedKey ? "" : (String(draft.embedApiKey ?? "").trim() || embedApiKey || ""),
+      rerankKey: draft.clearRerankKey ? "" : (String(draft.rerankApiKey ?? "").trim() || rerankApiKey || ""),
     };
-    const tasks = [];
-    if (embedModel) {
-      tasks.push(runProbe("embedding", async () => {
-        const embed = createEmbedder({
-          id: "probe", provider: local ? "ollama" : "openai-compatible",
-          baseUrl, model: embedModel, secretRef: "main",
-          dimensions: 0, batchSize: 1, queryPrefix: "", documentPrefix: "", isLocal: local,
-        }, resolveSecret);
-        const vecs = await embed(["ping"], "query");
-        return `可用（${vecs[0]?.length ?? 0} 维）`;
-      }));
-    } else {
-      tasks.push(Promise.resolve({ slot: "embedding", ok: true, skipped: true, ms: 0, detail: "未填写，将退化为纯 FTS 检索" }));
+    const chatConn = resolveConnection("chat", draftCfg, draftKeys);
+    const embedConn = resolveConnection("embedding", draftCfg, draftKeys);
+    const rerankConn = resolveConnection("rerank", draftCfg, draftKeys);
+    const draftProxyMode = draft.proxyMode ?? config.proxyMode;
+    const draftProxyUrl = draft.proxyUrl ?? config.proxyUrl;
+    if (!chatConn.baseUrl) {
+      return { ok: false, results: [{ slot: "chat", ok: false, ms: 0, detail: "请先填写 Chat API Base URL" }] };
     }
-    if (rerankModel) {
-      if (local) {
-        tasks.push(Promise.resolve({ slot: "rerank", ok: true, skipped: true, ms: 0, detail: "本地模式自动跳过 rerank" }));
-      } else {
-        tasks.push(runProbe("rerank", async () => {
-          const rerank = createReranker({ enabled: true, baseUrl, model: rerankModel, secretRef: "main" }, resolveSecret);
-          const ranked = await rerank("ping", ["ping"]);
-          return `可用（返回 ${ranked.length} 条）`;
-        }));
-      }
-    } else {
-      tasks.push(Promise.resolve({ slot: "rerank", ok: true, skipped: true, ms: 0, detail: "已关闭" }));
-    }
-    if (chatModel) {
-      tasks.push(runProbe("chat", async () => {
-        const endpoint = local ? `${baseUrl}/api/chat` : `${baseUrl}/chat/completions`;
-        const headers = { "content-type": "application/json" };
-        if (!local && effectiveKey) headers.authorization = `Bearer ${effectiveKey}`;
-        const body = local
-          ? { model: chatModel, messages: [{ role: "user", content: "hi" }], stream: false, options: { num_predict: 8 } }
-          : { model: chatModel, messages: [{ role: "user", content: "hi" }], stream: false, max_tokens: 8 };
-        const res = await fetch(endpoint, { method: "POST", headers, body: JSON.stringify(body), signal: AbortSignal.timeout(15000) });
-        if (!res.ok) {
-          const text = await res.text().catch(() => "");
-          throw new Error(`HTTP ${res.status}${text ? `: ${text.slice(0, 120)}` : ""}`);
+    const resolveSecret = async (ref) => {
+      if (ref === "embed") return embedConn.apiKey || undefined;
+      if (ref === "rerank") return rerankConn.apiKey || undefined;
+      return chatConn.apiKey || undefined;
+    };
+    await applyProxyConfig(draftProxyMode, draftProxyUrl, draftCfg);
+    try {
+      const runProbe = async (slot, fn) => {
+        const start = Date.now();
+        try {
+          const detail = await fn();
+          return { slot, ok: true, ms: Date.now() - start, detail };
+        } catch (err) {
+          const msg = String(err?.message ?? err).slice(0, 180);
+          return { slot, ok: false, ms: Date.now() - start, detail: msg };
         }
-        return "可用";
-      }));
-    } else {
-      tasks.push(Promise.resolve({ slot: "chat", ok: false, ms: 0, detail: "未填写 Chat 模型" }));
+      };
+      const tasks = [];
+      if (chatModel) {
+        tasks.push(runProbe("chat", async () => {
+          const endpoint = chatConn.isLocal ? `${chatConn.baseUrl}/api/chat` : `${chatConn.baseUrl}/chat/completions`;
+          const headers = { "content-type": "application/json" };
+          if (!chatConn.isLocal && chatConn.apiKey) headers.authorization = `Bearer ${chatConn.apiKey}`;
+          const body = chatConn.isLocal
+            ? { model: chatModel, messages: [{ role: "user", content: "hi" }], stream: false, options: { num_predict: 8 } }
+            : { model: chatModel, messages: [{ role: "user", content: "hi" }], stream: false, max_tokens: 8 };
+          const res = await coreFetch(endpoint, { method: "POST", headers, body: JSON.stringify(body), signal: AbortSignal.timeout(15000) });
+          if (!res.ok) {
+            const text = await res.text().catch(() => "");
+            throw new Error(`HTTP ${res.status}${text ? `: ${text.slice(0, 120)}` : ""}`);
+          }
+          return "可用";
+        }));
+      } else {
+        tasks.push(Promise.resolve({ slot: "chat", ok: false, ms: 0, detail: "未填写 Chat 模型" }));
+      }
+      if (embedModel) {
+        if (!embedConn.baseUrl) {
+          tasks.push(Promise.resolve({ slot: "embedding", ok: false, ms: 0, detail: "未填写 Embedding Base URL" }));
+        } else {
+          tasks.push(runProbe("embedding", async () => {
+            const embed = createEmbedder({
+              id: "probe", provider: embedConn.isLocal ? "ollama" : "openai-compatible",
+              baseUrl: embedConn.baseUrl, model: embedModel, secretRef: "embed",
+              dimensions: 0, batchSize: 1, queryPrefix: "", documentPrefix: "", isLocal: embedConn.isLocal,
+            }, resolveSecret);
+            const vecs = await embed(["ping"], "query");
+            return `可用（${vecs[0]?.length ?? 0} 维${embedConn.direct ? " · 直连" : ""}）`;
+          }));
+        }
+      } else {
+        tasks.push(Promise.resolve({ slot: "embedding", ok: true, skipped: true, ms: 0, detail: "未填写，将退化为纯 FTS 检索" }));
+      }
+      if (rerankModel) {
+        if (rerankConn.isLocal) {
+          tasks.push(Promise.resolve({ slot: "rerank", ok: true, skipped: true, ms: 0, detail: "本地模式自动跳过 rerank" }));
+        } else if (!rerankConn.baseUrl) {
+          tasks.push(Promise.resolve({ slot: "rerank", ok: false, ms: 0, detail: "未填写 Rerank Base URL" }));
+        } else {
+          tasks.push(runProbe("rerank", async () => {
+            const rerank = createReranker({
+              enabled: true, baseUrl: rerankConn.baseUrl, model: rerankModel, secretRef: "rerank",
+            }, resolveSecret);
+            const ranked = await rerank("ping", ["ping"]);
+            return `可用（返回 ${ranked.length} 条${rerankConn.direct ? " · 直连" : ""}）`;
+          }));
+        }
+      } else {
+        tasks.push(Promise.resolve({ slot: "rerank", ok: true, skipped: true, ms: 0, detail: "已关闭" }));
+      }
+      const results = await Promise.all(tasks);
+      return { ok: results.every((r) => r.ok), results };
+    } finally {
+      await applyProxyConfig(config.proxyMode, config.proxyUrl, config);
     }
-    const results = await Promise.all(tasks);
-    return { ok: results.every((r) => r.ok), results };
   });
   ipcMain.handle("notebooks:list", () => {
     const currentId = notebookId();
@@ -512,13 +993,13 @@ function registerIpc() {
     return { removed: true, relPath: removed.relPath, managedDeleted };
   });
   ipcMain.handle("insights:generate", async () => {
-    assertCloudConsent();
+    assertCloudConsent("chat");
     const deps = modelDeps();
     const files = kb.listFiles({ notebookId: notebookId() }).filter((f) => !f.summary && !f.isAiNote);
     let done = 0;
     for (const file of files) {
       const insight = await generateInsight(
-        { baseUrl: config.baseUrl, model: config.chatModel, secretRef: "main" },
+        { baseUrl: deps.chatBaseUrl, model: config.chatModel, secretRef: "main" },
         deps.resolveSecret,
         file.relPath,
         kb.fileTextSample(file.id),
@@ -530,7 +1011,7 @@ function registerIpc() {
   });
   ipcMain.handle("sections:list", () => kb.listSectionSummaries({ notebookId: notebookId() }));
   ipcMain.handle("sections:generate", async (event, opts = {}) => {
-    assertCloudConsent();
+    assertCloudConsent("chat");
     const deps = modelDeps();
     const nbId = notebookId();
     const nonAiIds = kb.listFiles({ notebookId: nbId }).filter((f) => !f.isAiNote).map((f) => f.id);
@@ -538,7 +1019,7 @@ function registerIpc() {
     return generateSectionSummaries({
       kb,
       scope: { notebookId: nbId, allowedFileIds: nonAiIds },
-      profile: { baseUrl: config.baseUrl, model: config.chatModel, secretRef: "main" },
+      profile: { baseUrl: deps.chatBaseUrl, model: config.chatModel, secretRef: "main" },
       resolveSecret: deps.resolveSecret,
       force: Boolean(opts?.force),
       onProgress: (progress) => event.sender.send("sections:progress", progress),
@@ -551,12 +1032,12 @@ function registerIpc() {
     saveAnswerAsNote(kb, notebookId(), activeNotebookPath(), question, answer, citations));
   ipcMain.handle("source:read", (_e, chunkId, radius) =>
     kb.readChunk({ notebookId: notebookId() }, chunkId, radius ?? 1));
-  ipcMain.handle("chat:mode", (_e, allowedFileIds) => {
+  ipcMain.handle("chat:mode", (_e, allowedFileIds, deepMode = false) => {
     if (!Array.isArray(allowedFileIds) || allowedFileIds.length === 0) {
-      return { mode: "none", estimatedTokens: 0, threshold: Number(config.fullReadMaxTokens) || 0, reason: "未勾选来源" };
+      return { mode: "none", estimatedTokens: 0, threshold: getEffectiveFullReadBudget(), reason: "未勾选来源" };
     }
     const scope = { notebookId: notebookId(), allowedFileIds };
-    const plan = planChatMode(scope);
+    const plan = planChatMode(scope, Boolean(deepMode));
     return { mode: plan.mode, estimatedTokens: plan.estimatedTokens, threshold: plan.threshold, reason: plan.reason ?? null };
   });
   ipcMain.handle("chat:list", () => kb.listConversations(notebookId()));
@@ -574,7 +1055,7 @@ function registerIpc() {
     const id = kb.createConversation(notebookId());
     return kb.getConversation(id);
   });
-  ipcMain.handle("chat:ask", async (event, question, allowedFileIds, conversationId, requestId) => {
+  ipcMain.handle("chat:ask", async (event, question, allowedFileIds, conversationId, requestId, deepMode = false) => {
     assertCloudConsent();
     if (!Array.isArray(allowedFileIds) || allowedFileIds.length === 0) {
       throw new Error("请先在左侧勾选至少一个来源文件后再提问。");
@@ -584,31 +1065,68 @@ function registerIpc() {
     try {
       const deps = modelDeps();
       const scope = { notebookId: notebookId(), allowedFileIds };
-      const plan = planChatMode(scope);
-      const registry = new CitationRegistry();
+      const plan = planChatMode(scope, Boolean(deepMode));
+      let registry = new CitationRegistry();
       // 历史从库里取最近 3 轮，与渲染层状态解耦，重启后追问仍有上下文
       const existing = conversationId ? kb.getConversation(conversationId) : null;
       const history = (existing?.messages ?? []).slice(-6).map((m) => ({ role: m.role, content: m.content }));
-      const profile = { baseUrl: config.baseUrl, model: config.chatModel, secretRef: "main" };
+      const profile = { baseUrl: deps.chatBaseUrl, model: config.chatModel, secretRef: "main" };
       const onToken = (token) => event.sender.send("chat:token", { requestId, token });
       const onReasoning = (token) => event.sender.send("chat:reasoning", { requestId, token });
+      let lastUsage = null;
+      const onUsage = (u) => { lastUsage = u; };
       let answer;
       let mode;
       let steps = [];
       let reason = plan.reason ?? null;
+      let segmentInfo = null;
+
+      const runSegmented = async () => {
+        registry = new CitationRegistry();
+        const segBudget = Math.max(16000, Math.min(plan.threshold || 60000, 180000));
+        const segPlan = await planSegmentedRead(deps, scope, question, { budgetTokens: segBudget });
+        const segmentCitations = registry.register(segPlan.segmentChunks);
+        const scatteredCitations = registry.register(segPlan.scatteredChunks);
+        const messages = buildSegmentedReadMessages({
+          mapText: segPlan.mapText,
+          segmentCitations,
+          scatteredCitations,
+          question,
+          history,
+        });
+        answer = await streamChat(profile, deps.resolveSecret, messages, onToken, {
+          signal: controller.signal,
+          onReasoning,
+          onUsage,
+        });
+        mode = "segmented";
+        segmentInfo = `精读 ${segPlan.selectedSegments.length}/${segPlan.totalSegments} 段${segPlan.hasSummaries ? " · 含全书地图" : " · 目录模式"}`;
+      };
+
       if (plan.mode === "full-read") {
         const citations = registry.register(plan.fullReadFiles.flatMap((f) => f.chunks));
         const messages = buildFullReadMessages(citations, plan.fullReadFiles, question, history);
-        answer = await streamChat(
-          profile,
-          deps.resolveSecret,
-          messages,
-          onToken,
-          { signal: controller.signal, onReasoning },
-        );
-        mode = plan.mode;
+        try {
+          answer = await streamChat(profile, deps.resolveSecret, messages, onToken, {
+            signal: controller.signal,
+            onReasoning,
+            onUsage,
+          });
+          mode = "full-read";
+        } catch (err) {
+          if (err?.isContextOverflow) {
+            pushRuntimeLog("warn", "chat", `全文直读触发上下文超限，已自动降级为分段精读：${err.message}`);
+            reason = "全文超出模型实际窗口，已自动降级为分段精读";
+            await runSegmented();
+          } else {
+            throw err;
+          }
+        }
+      } else if (plan.mode === "segmented") {
+        await runSegmented();
       } else {
         const tools = new KnowledgeTools(deps, scope);
+        const dynamicToolChars = Math.min(120000, Math.max(32000, Math.floor((plan.threshold || 48000) * 1.2)));
         const result = await runAgenticChat({
           profile,
           resolveSecret: deps.resolveSecret,
@@ -618,10 +1136,11 @@ function registerIpc() {
           citations: registry,
           onToken,
           onReasoning,
+          onUsage,
           onStep: (step) => event.sender.send("chat:step", { requestId, step }),
           signal: controller.signal,
           maxSteps: 10,
-          maxToolChars: 32000,
+          maxToolChars: dynamicToolChars,
           fallbackSearch: () => hybridSearch(deps, scope, question, { topK: 8, neighborRadius: 1 }),
         });
         answer = result.answer;
@@ -644,6 +1163,8 @@ function registerIpc() {
         citations: citations.map((c) => ({ displayNo: c.displayNo, locator: c.locator })),
         mode,
         steps,
+        usage: lastUsage,
+        segmentInfo,
         estimatedTokens: plan.estimatedTokens,
         threshold: plan.threshold,
         reason,
@@ -668,8 +1189,9 @@ function registerIpc() {
   });
 }
 
-app.whenReady().then(() => {
+app.whenReady().then(async () => {
   loadConfig();
+  await applyProxyConfig(config.proxyMode, config.proxyUrl, config);
   kb = new KnowledgeBase(dbPath());
   updater = createUpdater({
     app,

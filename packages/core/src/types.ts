@@ -26,6 +26,7 @@ export interface ChatModelProfile {
   model: string;
   secretRef?: string;
   contextWindow: number;
+  outputReserveTokens?: number;
   fullReadMaxTokens: number;
 }
 

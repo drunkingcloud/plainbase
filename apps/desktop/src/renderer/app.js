@@ -71,15 +71,35 @@ function getCheckedFileIds() {
   return [...document.querySelectorAll("#source-list input:checked")].map((i) => Number(i.value));
 }
 
-function modeLabel(mode, estimatedTokens, threshold, checkedCount) {
-  if (mode === "none") return "未勾选来源";
-  if (mode === "full-read") return `全文直读（约 ${estimatedTokens} / ${threshold} tokens）`;
-  const countPart = typeof checkedCount === "number" ? `已选 ${checkedCount} 篇 · ` : "";
-  if (mode === "agentic") return `多步翻书（${countPart}上限 ${threshold} tokens）`;
-  return `混合检索（${countPart}上限 ${threshold} tokens）`;
+function isDeepMode() {
+  return Boolean($("deep-mode")?.checked);
 }
 
-const MODE_TAGS = { "full-read": "全文直读", agentic: "多步翻书", retrieval: "混合检索" };
+function formatCacheTag(usage) {
+  if (!usage || !usage.promptTokens || !usage.cacheHitTokens) return "";
+  const pct = Math.min(100, Math.round((usage.cacheHitTokens / usage.promptTokens) * 100));
+  return pct > 0 ? ` · 缓存命中 ${pct}%` : "";
+}
+
+function modeLabel(mode, estimatedTokens, threshold, checkedCount, segmentInfo, usage) {
+  if (mode === "none") return "未勾选来源";
+  const cachePart = formatCacheTag(usage);
+  if (mode === "full-read") return `全文直读（约 ${estimatedTokens} / ${threshold} tokens${cachePart}）`;
+  const countPart = typeof checkedCount === "number" ? `已选 ${checkedCount} 篇 · ` : "";
+  if (mode === "segmented") {
+    const segPart = segmentInfo ? `${segmentInfo}${cachePart}` : `${countPart}上限 ${threshold} tokens`;
+    return `分段精读（${segPart}）`;
+  }
+  if (mode === "agentic") return `多步翻书（${countPart}上限 ${threshold} tokens${cachePart}）`;
+  return `混合检索（${countPart}上限 ${threshold} tokens${cachePart}）`;
+}
+
+const MODE_TAGS = {
+  "full-read": "全文直读",
+  segmented: "分段精读",
+  agentic: "多步翻书",
+  retrieval: "混合检索",
+};
 
 function syncAskButtonState() {
   const askBtn = $("ask-button");
@@ -109,7 +129,7 @@ async function refreshModeBadge() {
     return;
   }
   try {
-    const plan = await window.kb.chatMode(allowedFileIds);
+    const plan = await window.kb.chatMode(allowedFileIds, isDeepMode());
     $("mode-badge").textContent = "模式：" + modeLabel(plan.mode, plan.estimatedTokens, plan.threshold, allowedFileIds.length)
       + (plan.reason ? `（${plan.reason}）` : "");
   } catch { $("mode-badge").textContent = "模式：—"; }
@@ -687,22 +707,184 @@ $("update-action").addEventListener("click", async () => {
   }
 });
 
+$("deep-mode")?.addEventListener("change", refreshModeBadge);
+
+function syncProxyUrlRow() {
+  const mode = $("proxy-mode")?.value;
+  const row = $("proxy-url-row");
+  if (row) row.hidden = mode !== "custom";
+}
+
+$("proxy-mode")?.addEventListener("change", syncProxyUrlRow);
+
 const dialog = $("settings-dialog");
 let lastOpenedConfig = null;
+const fetchedChatModelMeta = new Map();
+
+const CONTEXT_SOURCE_LABELS = {
+  api: "接口返回",
+  ollama: "Ollama 实测",
+  heuristic: "按模型名推算",
+};
+
+function applyDetectedContext(meta) {
+  if (!meta || !meta.contextWindow) return;
+  const form = $("settings-form");
+  const hint = $("chat-context-hint");
+  form.chatContextWindow.value = meta.contextWindow;
+  form.outputReserveTokens.value = meta.outputReserveTokens;
+  const keptDisabled = String(form.fullReadMaxTokens.value).trim() === "0";
+  if (!keptDisabled) {
+    form.fullReadMaxTokens.value = meta.fullReadMaxTokens;
+  }
+  const srcLabel = CONTEXT_SOURCE_LABELS[meta.source] ?? "自动识别";
+  const fullReadText = keptDisabled
+    ? "全文上限保持 0（已禁用）"
+    : `全文上限 ${Number(meta.fullReadMaxTokens).toLocaleString()}`;
+  if (hint) {
+    hint.textContent = `已自动填充：上下文 ${Number(meta.contextWindow).toLocaleString()} · ${fullReadText}（${srcLabel}，可手动微调）`;
+  }
+}
+
+async function detectAndApplyChatContext(modelId) {
+  const id = String(modelId ?? "").trim();
+  const hint = $("chat-context-hint");
+  if (!id) {
+    if (hint) hint.textContent = "";
+    return;
+  }
+  const cached = fetchedChatModelMeta.get(id);
+  if (cached) {
+    applyDetectedContext(cached);
+    return;
+  }
+  try {
+    const res = await window.kb.inspectModel({ model: id, ...readSettingsDraft() });
+    if (res?.ok && res.detected) {
+      fetchedChatModelMeta.set(id, res);
+      applyDetectedContext(res);
+    } else if (hint) {
+      hint.textContent = "未识别到该模型的上下文规格，保持当前数值（可手动填写）";
+    }
+  } catch { /* 静默跳过 */ }
+}
+
+function readSettingsDraft() {
+  const form = $("settings-form");
+  return {
+    baseUrl: form.baseUrl.value.trim(),
+    embedBaseUrl: form.embedBaseUrl.value.trim(),
+    rerankBaseUrl: form.rerankBaseUrl.value.trim(),
+    embedModel: form.embedModel.value.trim(),
+    rerankModel: form.rerankModel.value.trim(),
+    chatModel: form.chatModel.value.trim(),
+    apiKey: form.apiKey.value.trim(),
+    embedApiKey: form.embedApiKey.value.trim(),
+    rerankApiKey: form.rerankApiKey.value.trim(),
+    clearEmbedKey: form.clearEmbedKey.checked,
+    clearRerankKey: form.clearRerankKey.checked,
+    embedDirect: form.embedDirect.checked,
+    rerankDirect: form.rerankDirect.checked,
+    proxyMode: form.proxyMode.value,
+    proxyUrl: form.proxyUrl.value.trim(),
+  };
+}
+
+function bindModelFetcher(role, btnId, inputName, listId, statusId) {
+  const btn = $(btnId);
+  if (!btn) return;
+  btn.addEventListener("click", async () => {
+    const form = $("settings-form");
+    const status = $(statusId);
+    const datalist = $(listId);
+    btn.disabled = true;
+    status.textContent = "正在拉取模型列表…";
+    try {
+      const res = await window.kb.listModels({ role, ...readSettingsDraft() });
+      if (!res.ok) {
+        status.textContent = `拉取失败：${res.error || "未知错误"}`;
+        return;
+      }
+      datalist.innerHTML = "";
+      for (const id of res.models) {
+        const opt = document.createElement("option");
+        opt.value = id;
+        datalist.appendChild(opt);
+      }
+      if (role === "chat" && res.modelMeta) {
+        fetchedChatModelMeta.clear();
+        for (const [id, meta] of Object.entries(res.modelMeta)) {
+          fetchedChatModelMeta.set(id, meta);
+        }
+        const currentChatModel = form.chatModel.value.trim();
+        if (currentChatModel && fetchedChatModelMeta.has(currentChatModel)) {
+          applyDetectedContext(fetchedChatModelMeta.get(currentChatModel));
+        }
+      }
+      if (res.models.length === 0) {
+        status.textContent = "接口未返回模型，可手动输入模型 ID";
+      } else {
+        const hint = res.recommendedCount > 0 && res.recommendedCount < res.models.length
+          ? `（已将 ${res.recommendedCount} 个匹配模型置顶）`
+          : "";
+        status.textContent = `已获取 ${res.models.length} 个模型${hint}，可在输入框下拉或输入筛选`;
+        const input = form[inputName];
+        if (input) input.focus();
+      }
+    } catch (err) {
+      status.textContent = `拉取失败：${err?.message ?? err}`;
+    } finally {
+      btn.disabled = false;
+    }
+  });
+}
+
+bindModelFetcher("chat", "fetch-chat-models", "chatModel", "chat-models-list", "chat-models-status");
+bindModelFetcher("embedding", "fetch-embed-models", "embedModel", "embed-models-list", "embed-models-status");
+bindModelFetcher("rerank", "fetch-rerank-models", "rerankModel", "rerank-models-list", "rerank-models-status");
+
+$("settings-form")?.chatModel?.addEventListener("change", (event) => {
+  detectAndApplyChatContext(event.target.value);
+});
+
 $("open-settings").addEventListener("click", async () => {
   const config = await refreshConfig();
   lastOpenedConfig = { ...config };
   const form = $("settings-form");
-  form.baseUrl.value = config.baseUrl;
-  form.embedModel.value = config.embedModel;
-  form.rerankModel.value = config.rerankModel;
-  form.chatModel.value = config.chatModel;
-  form.fullReadMaxTokens.value = config.fullReadMaxTokens;
+  form.baseUrl.value = config.baseUrl ?? "";
+  form.embedBaseUrl.value = config.embedBaseUrl ?? "";
+  form.rerankBaseUrl.value = config.rerankBaseUrl ?? "";
+  form.embedModel.value = config.embedModel ?? "";
+  form.rerankModel.value = config.rerankModel ?? "";
+  form.chatModel.value = config.chatModel ?? "";
+  form.chatContextWindow.value = config.chatContextWindow ?? 128000;
+  form.outputReserveTokens.value = config.outputReserveTokens ?? 8192;
+  form.fullReadMaxTokens.value = config.fullReadMaxTokens ?? 300000;
+  form.embedDirect.checked = Boolean(config.embedDirect);
+  form.rerankDirect.checked = Boolean(config.rerankDirect);
+  form.proxyMode.value = config.proxyMode ?? "system";
+  form.proxyUrl.value = config.proxyUrl ?? "";
+  syncProxyUrlRow();
   form.apiKey.value = "";
+  form.embedApiKey.value = "";
+  form.rerankApiKey.value = "";
+  form.clearEmbedKey.checked = false;
+  form.clearRerankKey.checked = false;
+  $("clear-embed-key-row").hidden = !config.hasEmbedKey;
+  $("clear-rerank-key-row").hidden = !config.hasRerankKey;
   form.cloudConsent.checked = config.cloudConsent;
   form.autoCheckUpdates.checked = config.autoCheckUpdates !== false;
   form.aliasesText.value = config.aliasesText ?? "";
-  $("settings-note").textContent = config.hasKey ? `已保存 API Key。${config.secretNote ?? ""}` : `尚未保存 API Key。${config.secretNote ?? ""}`;
+  const keyFlags = [
+    `Chat Key：${config.hasKey ? "已保存" : "未保存"}`,
+    `Embedding 独立 Key：${config.hasEmbedKey ? "已保存" : "未单独设置"}`,
+    `Rerank 独立 Key：${config.hasRerankKey ? "已保存" : "未单独设置"}`,
+  ].join(" · ");
+  $("settings-note").textContent = `${keyFlags}。${config.secretNote ?? ""}`;
+  $("chat-models-status").textContent = "";
+  $("chat-context-hint").textContent = "";
+  $("embed-models-status").textContent = "";
+  $("rerank-models-status").textContent = "";
   $("settings-test-result").textContent = "";
   $("settings-test-summary").textContent = '仅发送 "ping"/"hi"，不上传笔记内容';
   renderUpdateState(await window.kb.getUpdateState());
@@ -710,7 +892,6 @@ $("open-settings").addEventListener("click", async () => {
 });
 
 $("test-connection").addEventListener("click", async () => {
-  const form = $("settings-form");
   const btn = $("test-connection");
   const box = $("settings-test-result");
   const summary = $("settings-test-summary");
@@ -718,13 +899,7 @@ $("test-connection").addEventListener("click", async () => {
   summary.textContent = "正在检测…";
   box.textContent = "";
   try {
-    const res = await window.kb.testConfig({
-      baseUrl: form.baseUrl.value.trim(),
-      embedModel: form.embedModel.value.trim(),
-      rerankModel: form.rerankModel.value.trim(),
-      chatModel: form.chatModel.value.trim(),
-      apiKey: form.apiKey.value.trim(),
-    });
+    const res = await window.kb.testConfig(readSettingsDraft());
     summary.textContent = res.ok ? "全部可用" : "部分或全部不可用";
     for (const r of res.results ?? []) {
       const line = document.createElement("div");
@@ -744,26 +919,25 @@ $("test-connection").addEventListener("click", async () => {
 $("save-settings").addEventListener("click", async (event) => {
   event.preventDefault();
   const form = $("settings-form");
-  const nextBaseUrl = form.baseUrl.value.trim();
-  const nextEmbedModel = form.embedModel.value.trim();
-  const nextRerankModel = form.rerankModel.value.trim();
-  const nextChatModel = form.chatModel.value.trim();
+  const draft = readSettingsDraft();
+  const nextChatContextWindow = Math.max(4096, Number(form.chatContextWindow.value) || 128000);
+  const nextOutputReserveTokens = Math.max(1024, Number(form.outputReserveTokens.value) || 8192);
   const nextFullReadMaxTokens = Math.max(0, Number(form.fullReadMaxTokens.value) || 0);
-  const nextApiKey = form.apiKey.value.trim();
   const nextCloudConsent = form.cloudConsent.checked;
   const nextAutoCheckUpdates = form.autoCheckUpdates.checked;
   const needsScan = !lastOpenedConfig
-    || nextBaseUrl !== lastOpenedConfig.baseUrl
-    || nextEmbedModel !== lastOpenedConfig.embedModel
+    || draft.baseUrl !== lastOpenedConfig.baseUrl
+    || draft.embedBaseUrl !== (lastOpenedConfig.embedBaseUrl ?? "")
+    || draft.embedModel !== lastOpenedConfig.embedModel
+    || draft.embedDirect !== Boolean(lastOpenedConfig.embedDirect)
     || (!lastOpenedConfig.cloudConsent && nextCloudConsent)
-    || (!lastOpenedConfig.hasKey && Boolean(nextApiKey));
+    || (!lastOpenedConfig.hasKey && Boolean(draft.apiKey))
+    || (!lastOpenedConfig.hasEmbedKey && Boolean(draft.embedApiKey));
   await window.kb.setConfig({
-    baseUrl: nextBaseUrl,
-    embedModel: nextEmbedModel,
-    rerankModel: nextRerankModel,
-    chatModel: nextChatModel,
+    ...draft,
+    chatContextWindow: nextChatContextWindow,
+    outputReserveTokens: nextOutputReserveTokens,
     fullReadMaxTokens: nextFullReadMaxTokens,
-    apiKey: nextApiKey,
     cloudConsent: nextCloudConsent,
     autoCheckUpdates: nextAutoCheckUpdates,
     aliasesText: form.aliasesText.value,
@@ -889,7 +1063,7 @@ $("ask-form").addEventListener("submit", async (event) => {
   });
 
   try {
-    const result = await window.kb.ask(question, allowedFileIds, conversationId, requestId);
+    const result = await window.kb.ask(question, allowedFileIds, conversationId, requestId, isDeepMode());
     if (requestId !== currentRequestId) return;
     $("question").value = "";
     conversationId = result.conversationId;
@@ -900,12 +1074,19 @@ $("ask-form").addEventListener("submit", async (event) => {
     stageEl.remove();
     const tag = document.createElement("div");
     tag.className = "mode-tag";
-    tag.textContent = modeLabel(result.mode, result.estimatedTokens, result.threshold, allowedFileIds.length);
+    tag.textContent = modeLabel(
+      result.mode,
+      result.estimatedTokens,
+      result.threshold,
+      allowedFileIds.length,
+      result.segmentInfo,
+      result.usage,
+    );
     answerEl.insertBefore(tag, answerEl.firstChild);
     renderAnswer(bodyEl, result.answer, streamingCitations);
     const citedOnly = result.citations.filter((c) => (result.citedNumbers ?? []).includes(c.displayNo));
     appendMessageActions(answerEl, question, result.answer, citedOnly, streamingCitations);
-    $("mode-badge").textContent = "模式：" + tag.textContent;
+    $("mode-badge").textContent = "模式：" + tag.textContent + (result.reason ? `（${result.reason}）` : "");
     await refreshHistorySelect();
   } catch (err) {
     if (requestId !== currentRequestId) return;

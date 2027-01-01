@@ -4,6 +4,8 @@ contextBridge.exposeInMainWorld("kb", {
   getConfig: () => ipcRenderer.invoke("config:get"),
   setConfig: (next) => ipcRenderer.invoke("config:set", next),
   testConfig: (draft) => ipcRenderer.invoke("config:test", draft),
+  listModels: (draft) => ipcRenderer.invoke("models:list", draft),
+  inspectModel: (draft) => ipcRenderer.invoke("models:inspect", draft),
   listNotebooks: () => ipcRenderer.invoke("notebooks:list"),
   createNotebook: (opts) => ipcRenderer.invoke("notebooks:create", opts),
   switchNotebook: (id) => ipcRenderer.invoke("notebooks:switch", id),
@@ -23,10 +25,10 @@ contextBridge.exposeInMainWorld("kb", {
   onSectionsProgress: (cb) => ipcRenderer.on("sections:progress", (_e, progress) => cb(progress)),
   saveNote: (question, answer, citations) => ipcRenderer.invoke("note:save", question, answer, citations),
   readSource: (chunkId, radius) => ipcRenderer.invoke("source:read", chunkId, radius),
-  ask: (question, allowedFileIds, conversationId, requestId) =>
-    ipcRenderer.invoke("chat:ask", question, allowedFileIds, conversationId, requestId),
+  ask: (question, allowedFileIds, conversationId, requestId, deepMode) =>
+    ipcRenderer.invoke("chat:ask", question, allowedFileIds, conversationId, requestId, deepMode),
   chatAbort: (requestId) => ipcRenderer.invoke("chat:abort", requestId),
-  chatMode: (allowedFileIds) => ipcRenderer.invoke("chat:mode", allowedFileIds),
+  chatMode: (allowedFileIds, deepMode) => ipcRenderer.invoke("chat:mode", allowedFileIds, deepMode),
   listConversations: () => ipcRenderer.invoke("chat:list"),
   getConversation: (id) => ipcRenderer.invoke("chat:get", id),
   deleteConversation: (id) => ipcRenderer.invoke("chat:delete", id),

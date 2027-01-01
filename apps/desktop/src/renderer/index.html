@@ -43,6 +43,7 @@
   <header id="chat-header">
     <span id="mode-badge" class="muted">模式：—</span>
     <div class="header-actions">
+      <label class="deep-toggle" title="开启后使用多步翻书引擎（支持全书扫描与按段精读）"><input type="checkbox" id="deep-mode"> 深度翻书</label>
       <select id="history-select" title="切换历史对话">
         <option value="">历史对话</option>
       </select>
@@ -66,15 +67,72 @@
 <dialog id="settings-dialog">
   <form method="dialog" id="settings-form">
     <h2>模型设置</h2>
-    <label>API Base URL<input name="baseUrl"></label>
-    <label>Embedding 模型<input name="embedModel"></label>
-    <label>Rerank 模型（留空关闭）<input name="rerankModel"></label>
-    <label>Chat 模型<input name="chatModel"></label>
-    <label>全文直读上限（估算 token，0 = 禁用，超过走检索）<input name="fullReadMaxTokens" type="number" min="0" step="1000"></label>
-    <label>API Key（留空保持不变）<input name="apiKey" type="password" autocomplete="off"></label>
-    <label class="check"><input name="cloudConsent" type="checkbox"> 允许把本地文本发送到云端接口（embedding / rerank / chat / 摘要）</label>
-    <label class="check"><input name="autoCheckUpdates" type="checkbox"> 启动时自动检查 GitHub Releases 更新</label>
-    <label>术语 / 译名 / 别名表（每行一组，逗号分隔，当前笔记本生效）<textarea name="aliasesText" rows="3" placeholder="例如：&#10;Dasein, 此在, 亲在&#10;理念, 理型, Form"></textarea></label>
+    <fieldset class="settings-group">
+      <legend>对话模型（Chat）</legend>
+      <label>Chat API Base URL<input name="baseUrl" placeholder="https://api.deepseek.com/v1"></label>
+      <label>Chat 模型
+        <div class="input-with-btn">
+          <input name="chatModel" list="chat-models-list" placeholder="例如 deepseek-flash">
+          <button type="button" id="fetch-chat-models" class="mini-btn">获取模型</button>
+        </div>
+        <datalist id="chat-models-list"></datalist>
+        <span id="chat-models-status" class="muted inline-status"></span>
+      </label>
+      <label>Chat API Key（留空保持不变）<input name="apiKey" type="password" autocomplete="off"></label>
+      <div class="settings-grid-3">
+        <label>上下文窗口<input name="chatContextWindow" type="number" min="4096" step="1000"></label>
+        <label>输出预留<input name="outputReserveTokens" type="number" min="1024" step="1024"></label>
+        <label>全文直读上限<input name="fullReadMaxTokens" type="number" min="0" step="10000" title="估算 token，0 = 禁用，超过自动走分段精读"></label>
+      </div>
+      <span id="chat-context-hint" class="muted inline-status"></span>
+    </fieldset>
+
+    <fieldset class="settings-group">
+      <legend>向量模型（Embedding · 可独立配置）</legend>
+      <label>Embedding Base URL（留空复用 Chat；本地 Ollama 如 http://127.0.0.1:11434）<input name="embedBaseUrl" placeholder="例如 https://api.siliconflow.cn/v1"></label>
+      <label>Embedding 模型（留空则仅用本地关键词检索）
+        <div class="input-with-btn">
+          <input name="embedModel" list="embed-models-list" placeholder="例如 Qwen/Qwen3-Embedding-0.6B">
+          <button type="button" id="fetch-embed-models" class="mini-btn">获取模型</button>
+        </div>
+        <datalist id="embed-models-list"></datalist>
+        <span id="embed-models-status" class="muted inline-status"></span>
+      </label>
+      <label>Embedding API Key（留空保持不变；同源时自动复用 Chat Key）<input name="embedApiKey" type="password" autocomplete="off"></label>
+      <label class="check" id="clear-embed-key-row" hidden><input name="clearEmbedKey" type="checkbox"> 清除已保存的独立 Embedding API Key</label>
+      <label class="check"><input name="embedDirect" type="checkbox"> Embedding 不走代理（直连，适合国内服务商如硅基流动）</label>
+    </fieldset>
+
+    <fieldset class="settings-group">
+      <legend>重排模型（Rerank · 可独立配置）</legend>
+      <label>Rerank Base URL（留空依次复用 Embedding / Chat）<input name="rerankBaseUrl" placeholder="留空复用 Embedding 或 Chat Base URL"></label>
+      <label>Rerank 模型（留空关闭）
+        <div class="input-with-btn">
+          <input name="rerankModel" list="rerank-models-list" placeholder="例如 Qwen/Qwen3-Reranker-0.6B">
+          <button type="button" id="fetch-rerank-models" class="mini-btn">获取模型</button>
+        </div>
+        <datalist id="rerank-models-list"></datalist>
+        <span id="rerank-models-status" class="muted inline-status"></span>
+      </label>
+      <label>Rerank API Key（留空保持不变；同源时自动复用 Embedding / Chat Key）<input name="rerankApiKey" type="password" autocomplete="off"></label>
+      <label class="check" id="clear-rerank-key-row" hidden><input name="clearRerankKey" type="checkbox"> 清除已保存的独立 Rerank API Key</label>
+      <label class="check"><input name="rerankDirect" type="checkbox"> Rerank 不走代理（直连，适合国内服务商如硅基流动）</label>
+    </fieldset>
+
+    <fieldset class="settings-group">
+      <legend>网络代理与通用设置</legend>
+      <label>网络代理
+        <select name="proxyMode" id="proxy-mode">
+          <option value="system">跟随系统代理（推荐：自动使用 Windows 系统代理）</option>
+          <option value="custom">自定义代理地址（HTTP / HTTPS / SOCKS5）</option>
+          <option value="direct">直连（不使用代理）</option>
+        </select>
+      </label>
+      <label id="proxy-url-row">代理地址（例如 http://127.0.0.1:7890 或 socks5://127.0.0.1:10808）<input name="proxyUrl" placeholder="http://127.0.0.1:7890"></label>
+      <label class="check"><input name="cloudConsent" type="checkbox"> 允许把本地文本发送到云端接口（embedding / rerank / chat / 摘要）</label>
+      <label class="check"><input name="autoCheckUpdates" type="checkbox"> 启动时自动检查 GitHub Releases 更新</label>
+      <label>术语 / 译名 / 别名表（每行一组，逗号分隔，当前笔记本生效）<textarea name="aliasesText" rows="3" placeholder="例如：&#10;Dasein, 此在, 亲在&#10;理念, 理型, Form"></textarea></label>
+    </fieldset>
     <div id="test-row">
       <button type="button" id="test-connection">测试连接</button>
       <span id="settings-test-summary" class="muted">仅发送 "ping"/"hi"，不上传笔记内容</span>

@@ -1,6 +1,7 @@
-// 泛用章节导览：把文件按真实标题或等距虚拟分节切开，逐节调用对话模型生成摘要。
+// 泛用章节导览：把文件按真实标题或等距虚拟分节切开，批量读取完整章节内容生成高密度导览摘要。
 // 摘要只描述本节原文，不引入外部知识；文件内容变更重索引时由 db 层清空旧摘要。
 import { completeChat, type ChatProfileLike, type SecretResolver } from "./chat.ts";
+import { PLAIN_CHAPTER_RE } from "./chunker.ts";
 import type { KnowledgeBase } from "./db.ts";
 import type { Scope, SourceLocator } from "./types.ts";
 
@@ -12,6 +13,8 @@ export interface PlannedSection {
   endLine: number;
   chunkCount: number;
   sampleText: string;
+  fullText: string;
+  chunks: SourceLocator[];
 }
 
 export interface SectionSummaryInput {
@@ -32,6 +35,9 @@ export interface GenerateSectionSummariesOptions {
   resolveSecret: SecretResolver;
   force?: boolean;
   signal?: AbortSignal;
+  batchMaxChars?: number; // 批量生成单批最大字符数，默认 45000
+  batchMaxSections?: number; // 单批最多章节数，默认 10
+  concurrency?: number; // 批次并发数，默认 3
   onProgress?: (p: { doneSections: number; totalSections: number; currentFile: string }) => void;
 }
 
@@ -74,7 +80,7 @@ export function formatAliasGroups(groups: string[][]): string {
     .join("\n");
 }
 
-function buildSampleText(chunks: SourceLocator[], maxChars = 6000): string {
+function buildSampleText(chunks: SourceLocator[], maxChars = SAMPLE_MAX_CHARS): string {
   if (!chunks.length) return "";
   const full = chunks.map((c) => c.text.trim()).join("\n\n");
   if (full.length <= maxChars) return full;
@@ -95,8 +101,6 @@ function buildSampleText(chunks: SourceLocator[], maxChars = 6000): string {
   return joined.length > maxChars ? joined.slice(0, maxChars) : joined;
 }
 
-const PLAIN_CHAPTER_RE = /^(?:第[零一二三四五六七八九十百千万两0-9]+[卷部篇章回节集话](?:[\s:：、.\-—]+.*)?|卷[零一二三四五六七八九十0-9]+(?:[\s:：、.\-—]+.*)?|Chapter\s+[0-9IVX]+(?:[\s:：.\-—]+.*)?|Part\s+[0-9IVX]+(?:[\s:：.\-—]+.*)?)$/i;
-
 function detectPlainChapterHeading(text: string): string {
   for (const raw of text.split("\n").slice(0, 3)) {
     const line = raw.trim();
@@ -109,6 +113,7 @@ function detectPlainChapterHeading(text: string): string {
 function makeSection(sectionIndex: number, heading: string, chunks: SourceLocator[]): PlannedSection {
   const first = chunks[0];
   const last = chunks[chunks.length - 1];
+  const fullText = chunks.map((c) => c.text.trim()).filter(Boolean).join("\n\n");
   return {
     sectionIndex,
     heading,
@@ -116,7 +121,9 @@ function makeSection(sectionIndex: number, heading: string, chunks: SourceLocato
     startLine: first.startLine,
     endLine: last.endLine,
     chunkCount: chunks.length,
-    sampleText: buildSampleText(chunks),
+    sampleText: buildSampleText(chunks, SAMPLE_MAX_CHARS),
+    fullText,
+    chunks,
   };
 }
 
@@ -187,10 +194,17 @@ export function planFileSections(kb: KnowledgeBase, scope: Scope, fileId: number
 
 const SECTION_SUMMARY_SYSTEM_PROMPT = [
   "你为本地资料库生成高信息密度的章节导览摘要（用于长文本全书检索地图）。",
-  "请用 3-5 句中文概括本节实质内容：",
+  "请用 3-5 句中文概括本节实质内容，并在末尾补 1 句「人物/线索变动」（若无明显人物则写核心概念推进）：",
   "- 若是哲学、人文社科或技术著作：列出核心概念/术语、主要论点与论证推进、关键反驳或结论；",
-  "- 若是叙事或文学文本：列出关键事件与时间地点、主要人物关系变化、重要物件/线索/伏笔与情节转折。",
+  "- 若是叙事或文学文本：列出关键事件与时间地点、主要人物状态与关系变化、重要物件/线索/伏笔与情节转折。",
   "要求：严格忠于原文，保留具体人名、专名与关键细节（切忌空泛套话），不要添加序号前缀，直接输出摘要。",
+].join("\n");
+
+const BATCH_SUMMARY_SYSTEM_PROMPT = [
+  "你为本地资料库批量生成高信息密度的章节导览摘要（用于长文本全书检索地图）。",
+  "对输入中给出的每一个章节，各自生成 3-5 句高密度中文摘要，包含关键事件/论点、主要人物状态或关系变化、重要物件/伏笔/转折（保留具体人名与专名，严格忠于原文）。",
+  "严格输出 JSON 数组，不要输出任何额外解释或 Markdown 之外的文字，格式：",
+  '[{"sectionIndex": 0, "summary": "..."}, ...]',
 ].join("\n");
 
 function cleanSummary(raw: string): string {
@@ -200,10 +214,126 @@ function cleanSummary(raw: string): string {
   return stripped || trimmed;
 }
 
+function parseBatchSummaries(raw: string): Map<number, string> {
+  const out = new Map<number, string>();
+  const cleaned = raw.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
+  const tryParse = (s: string): unknown => {
+    try { return JSON.parse(s); } catch { return null; }
+  };
+  let parsed = tryParse(cleaned);
+  if (!parsed) {
+    const start = cleaned.indexOf("[");
+    const end = cleaned.lastIndexOf("]");
+    if (start >= 0 && end > start) parsed = tryParse(cleaned.slice(start, end + 1));
+  }
+  const arr = Array.isArray(parsed)
+    ? parsed
+    : (parsed && typeof parsed === "object" && Array.isArray((parsed as { items?: unknown[] }).items))
+      ? (parsed as { items: unknown[] }).items
+      : null;
+  if (!arr) return out;
+  for (const item of arr) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const idx = Number(rec.sectionIndex ?? rec.section_index ?? rec.index);
+    const summary = typeof rec.summary === "string" ? cleanSummary(rec.summary) : "";
+    if (Number.isInteger(idx) && idx >= 0 && summary && summary !== "（无摘要）") {
+      out.set(idx, summary);
+    }
+  }
+  return out;
+}
+
+async function summarizeSingleSection(
+  fileRelPath: string,
+  section: PlannedSection,
+  profile: ChatProfileLike,
+  resolveSecret: SecretResolver,
+  signal?: AbortSignal,
+  partMaxChars = 35000,
+): Promise<string> {
+  const full = section.fullText || section.sampleText;
+  const label = section.heading || `第 ${section.sectionIndex + 1} 节`;
+  if (full.length <= partMaxChars) {
+    const answer = await completeChat(
+      profile,
+      resolveSecret,
+      [
+        { role: "system", content: SECTION_SUMMARY_SYSTEM_PROMPT },
+        { role: "user", content: `文件：${fileRelPath}\n章节：${label}\n\n${full}` },
+      ],
+      { signal },
+    );
+    return cleanSummary(answer);
+  }
+  // 超长单章：逐段读完再合并，避免采样漏情节
+  const partSummaries: string[] = [];
+  for (let offset = 0; offset < full.length; offset += partMaxChars) {
+    signal?.throwIfAborted();
+    const partText = full.slice(offset, offset + partMaxChars);
+    const partNo = partSummaries.length + 1;
+    const partAns = await completeChat(
+      profile,
+      resolveSecret,
+      [
+        { role: "system", content: SECTION_SUMMARY_SYSTEM_PROMPT },
+        { role: "user", content: `文件：${fileRelPath}\n章节：${label}（分段 ${partNo}）\n\n${partText}` },
+      ],
+      { signal },
+    );
+    partSummaries.push(`【第${partNo}部分】${cleanSummary(partAns)}`);
+  }
+  signal?.throwIfAborted();
+  const merged = await completeChat(
+    profile,
+    resolveSecret,
+    [
+      { role: "system", content: SECTION_SUMMARY_SYSTEM_PROMPT },
+      { role: "user", content: `文件：${fileRelPath}\n章节：${label}\n请将以下分段要点合并为本节完整的 3-5 句高密度导览摘要：\n\n${partSummaries.join("\n\n")}` },
+    ],
+    { signal },
+  );
+  return cleanSummary(merged);
+}
+
+function packSectionBatches(
+  sections: PlannedSection[],
+  maxChars: number,
+  maxSections: number,
+): PlannedSection[][] {
+  const batches: PlannedSection[][] = [];
+  let cur: PlannedSection[] = [];
+  let curChars = 0;
+  for (const sec of sections) {
+    const len = (sec.fullText || sec.sampleText).length;
+    if (len > maxChars) {
+      if (cur.length) {
+        batches.push(cur);
+        cur = [];
+        curChars = 0;
+      }
+      batches.push([sec]);
+      continue;
+    }
+    if (cur.length && (cur.length >= maxSections || curChars + len > maxChars)) {
+      batches.push(cur);
+      cur = [];
+      curChars = 0;
+    }
+    cur.push(sec);
+    curChars += len;
+  }
+  if (cur.length) batches.push(cur);
+  return batches;
+}
+
 export async function generateSectionSummaries(
   options: GenerateSectionSummariesOptions,
 ): Promise<GenerateSectionSummariesResult> {
   const { kb, scope, profile, resolveSecret, force = false } = options;
+  const batchMaxChars = Math.max(4000, options.batchMaxChars ?? 45000);
+  const batchMaxSections = Math.max(1, options.batchMaxSections ?? 10);
+  const concurrency = Math.max(1, Math.min(6, options.concurrency ?? 3));
   const files = kb.listFiles(scope).filter((f) => options.fileId === undefined || f.id === options.fileId);
   const work: { file: (typeof files)[number]; sections: PlannedSection[] }[] = [];
   let skippedFiles = 0;
@@ -228,42 +358,84 @@ export async function generateSectionSummaries(
 
   for (const item of work) {
     options.signal?.throwIfAborted();
-    const summaries: SectionSummaryInput[] = [];
-    for (let i = 0; i < item.sections.length; i++) {
-      options.signal?.throwIfAborted();
-      const section = item.sections[i];
-      const answer = await completeChat(
-        profile,
-        resolveSecret,
-        [
-          { role: "system", content: SECTION_SUMMARY_SYSTEM_PROMPT },
-          {
-            role: "user",
-            content: `文件：${item.file.relPath}\n章节：${section.heading || `第 ${section.sectionIndex + 1} 节`}\n\n${section.sampleText}`,
-          },
-        ],
-        { signal: options.signal },
-      );
-      options.signal?.throwIfAborted();
-      summaries.push({
-        sectionIndex: section.sectionIndex,
-        heading: section.heading,
-        startChunkId: section.startChunkId,
-        startLine: section.startLine,
-        endLine: section.endLine,
-        chunkCount: section.chunkCount,
-        summary: cleanSummary(answer),
-      });
-      doneSections += 1;
-      // 最后一个节留到文件落库后再上报，保证「写完文件」的进度事件真实发生。
-      if (i < item.sections.length - 1) {
-        options.onProgress?.({
-          doneSections,
-          totalSections,
-          currentFile: item.file.relPath,
-        });
+    const batches = packSectionBatches(item.sections, batchMaxChars, batchMaxSections);
+    const summaryByIndex = new Map<number, string>();
+    let nextBatch = 0;
+
+    const runWorker = async () => {
+      for (;;) {
+        options.signal?.throwIfAborted();
+        const bi = nextBatch++;
+        if (bi >= batches.length) break;
+        const batch = batches[bi];
+        if (batch.length === 1) {
+          const sec = batch[0];
+          const text = await summarizeSingleSection(
+            item.file.relPath,
+            sec,
+            profile,
+            resolveSecret,
+            options.signal,
+            Math.min(35000, batchMaxChars),
+          );
+          summaryByIndex.set(sec.sectionIndex, text);
+          doneSections += 1;
+          if (doneSections < totalSections) {
+            options.onProgress?.({ doneSections, totalSections, currentFile: item.file.relPath });
+          }
+          continue;
+        }
+        const batchPrompt = batch
+          .map((sec) => {
+            const label = sec.heading || `第 ${sec.sectionIndex + 1} 节`;
+            const body = sec.fullText || sec.sampleText;
+            return `=== sectionIndex=${sec.sectionIndex} | ${label} (L${sec.startLine}-L${sec.endLine}) ===\n${body}`;
+          })
+          .join("\n\n");
+        const raw = await completeChat(
+          profile,
+          resolveSecret,
+          [
+            { role: "system", content: BATCH_SUMMARY_SYSTEM_PROMPT },
+            { role: "user", content: `文件：${item.file.relPath}\n\n${batchPrompt}` },
+          ],
+          { signal: options.signal },
+        );
+        const parsed = parseBatchSummaries(raw);
+        for (const sec of batch) {
+          options.signal?.throwIfAborted();
+          let text = parsed.get(sec.sectionIndex);
+          if (!text) {
+            text = await summarizeSingleSection(
+              item.file.relPath,
+              sec,
+              profile,
+              resolveSecret,
+              options.signal,
+              Math.min(35000, batchMaxChars),
+            );
+          }
+          summaryByIndex.set(sec.sectionIndex, text);
+          doneSections += 1;
+        }
+        if (doneSections < totalSections) {
+          options.onProgress?.({ doneSections, totalSections, currentFile: item.file.relPath });
+        }
       }
-    }
+    };
+
+    const workers = Array.from({ length: Math.min(concurrency, batches.length) }, () => runWorker());
+    await Promise.all(workers);
+
+    const summaries: SectionSummaryInput[] = item.sections.map((section) => ({
+      sectionIndex: section.sectionIndex,
+      heading: section.heading,
+      startChunkId: section.startChunkId,
+      startLine: section.startLine,
+      endLine: section.endLine,
+      chunkCount: section.chunkCount,
+      summary: summaryByIndex.get(section.sectionIndex) ?? "（无摘要）",
+    }));
     kb.replaceSectionSummaries(item.file.id, summaries);
     generatedFiles += 1;
     generatedSections += summaries.length;
