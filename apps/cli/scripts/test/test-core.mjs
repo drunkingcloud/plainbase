@@ -842,6 +842,62 @@ assert.equal(customCalled, true, "setFetchImpl 注入应生效");
 setFetchImpl(origFetch);
 assert.equal(isContextLengthError(400, "This model's maximum context length is 128000 tokens"), true);
 assert.equal(isContextLengthError(500, "internal server error"), false);
+// 4f. 全书地图超预算时不截断丢弃后半本（比例压缩 + 相邻折叠均保留首尾）
+{
+  const tightMap = buildBookMap(segKb, segScope, 160);
+  assert.equal(tightMap.hasSummaries, true);
+  assert.ok(tightMap.text.includes("第一章"), "紧凑全书地图必须保留开篇章节");
+  assert.ok(tightMap.text.includes("第三章"), "紧凑全书地图不得截断丢弃末尾章节");
+  assert.ok(!tightMap.text.includes("已按预算截断"), "全书地图不得出现尾部硬截断提示");
+}
+
+// 4g. 章节导览参与分段精读选段（原文未字面命中，但导览摘要命中时仍能拉入对应段）
+{
+  const sumRouteKb = new KnowledgeBase(":memory:");
+  sumRouteKb.upsertNotebook("nb-sum-route", "导览选段测试", "/tmp/sum-route");
+  const filler = "普通叙述句子用于撑开章节字数并形成独立虚拟分段。".repeat(320);
+  const multiDoc = [
+    "第一章 引言",
+    filler,
+    "第二章 过程",
+    filler,
+    "第三章 尾声",
+    filler,
+  ].join("\n\n");
+  sumRouteKb.indexFile("nb-sum-route", "论文.txt", "sha-sr", "utf-8", chunkText(multiDoc));
+  const srScope = { notebookId: "nb-sum-route" };
+  const srFile = sumRouteKb.listFiles(srScope)[0];
+  const srPlanned = planFileSections(sumRouteKb, srScope, srFile.id);
+  assert.equal(srPlanned.length, 3);
+  sumRouteKb.replaceSectionSummaries(
+    srFile.id,
+    srPlanned.map((p, idx) => ({
+      sectionIndex: p.sectionIndex,
+      heading: p.heading,
+      startChunkId: p.startChunkId,
+      startLine: p.startLine,
+      endLine: p.endLine,
+      chunkCount: p.chunkCount,
+      summary: idx === 2
+        ? "核心：本节给出跨模块容错回退的最终架构结论。｜实体：容错回退, 熔断器｜推进：确立最终治理方案。"
+        : "核心：背景介绍与常规流程说明。｜实体：常规流程｜推进：铺垫背景。",
+    })),
+  );
+  const srSegs = buildVirtualSegments(sumRouteKb, srScope, 4000);
+  assert.ok(srSegs.length >= 3, "3 个大章应拆为至少 3 个虚拟段");
+  const srPlan = await planSegmentedRead(
+    { kb: sumRouteKb, embeddingProfileId: "none", rerank: null },
+    srScope,
+    "容错回退和熔断器的最终架构结论是什么？",
+    { budgetTokens: 12000, targetSegments: 1 },
+  );
+  assert.ok(
+    srPlan.selectedSegments.some((s) => s.heading.includes("第三章")),
+    "即使原文未出现字面词，导览命中应把第三章所在虚拟段拉入第 1 层精读",
+  );
+  sumRouteKb.close();
+}
+
 segKb.close();
 
 console.log("全部测试通过: FTS5 / 同意门禁 / .kbignore / GBK / 增量 / chunker 行号与章切 / 4 工具 / scope 隔离 / 三模式路由 / 全文前缀缓存 / 分段精读与批量地图 / 代理注入 / 对话持久化 / 回归用例 / 位置分桶 / 虚拟锚点 / agent 多轮与降级");

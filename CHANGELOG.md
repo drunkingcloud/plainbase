@@ -14,7 +14,11 @@
   - **自动拉取可用模型与两层上下文自动检测**（`apps/desktop/src/main.mjs`、`preload.cjs`、`renderer/app.js`）：新增 `models:list`（支持 OpenAI 兼容 `GET /models` 与 Ollama `GET /api/tags`，按角色将匹配模型置顶）与 `models:inspect`；拉取或选中 Chat 模型时优先读取接口返回的 `context_length` 等元数据或 Ollama `/api/show`，否则按常见模型名推算并自动联动填充上下文窗口、输出预留与全文直读上限（保留手动设 `0` 禁用全文直读）。
   - **纯文本章切与批量整章全书地图**（`packages/core/src/chunker.ts`、`sections.ts`）：`chunkText` 遇纯文本章节行强制断片并写入 `heading`；`generateSectionSummaries` 改为读取完整章节内容并按批（10 章 / 45,000 字，3 路并发）批量生成高密度摘要（含人物状态与伏笔变动），超长单章自动分段合并。
   - **虚拟分段与分段精读模式**（`packages/core/src/segmented.ts`）：超出全文预算时默认走分段精读（`[第 0 层] 全书地图` + `[第 1 层] 1–3 个连续原文段` + `[第 2 层] 段外零散切片及邻片`），无摘要时自动降级为章节目录；对话顶栏新增「深度翻书」开关，多步翻书新增内部 `read_segment` 工具与动态字符预算（外部 MCP 仍保持 4 工具契约）。
-  - **测试覆盖**：`test-core.mjs` 与 `test-secret-store.mjs` 补齐前缀缓存不变性、动态预算、纯文本章切、批量摘要、虚拟分段与三层拼装、无摘要降级、`read_segment`、代理注入与多槽位凭据清除单测，全部 5 套测试通过。
+  - **泛用章节导览与全覆盖地图增强**（`packages/core/src/sections.ts`、`segmented.ts`）：
+    - 将章节导览升级为领域无关的三槽位紧凑格式（`核心：…｜实体：…｜推进：…`），同时适配小说、哲学社科、技术文档、历史传记与研究笔记；
+    - 修复 `buildBookMap` 超出 `maxMapChars` 时的尾部硬截断问题，改为按比例收紧每条摘要长度并在超多章节时自动折叠相邻区间，确保从首节到末节始终完整可见；
+    - `planSegmentedRead` 新增章节导览匹配加权（含笔记本别名表展开），原文单切片未字面命中时也能将导览高度相关的章节原文拉入第 1 层精读。
+  - **测试覆盖**：`test-core.mjs` 与 `test-secret-store.mjs` 补齐前缀缓存不变性、动态预算、纯文本章切、批量摘要、虚拟分段与三层拼装、全覆盖地图折叠、导览参与选段、无摘要降级、`read_segment`、代理注入与多槽位凭据清除单测，全部 5 套测试通过。
 
 ## [0.2.0] - 2026-12-30
 
