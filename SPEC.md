@@ -101,4 +101,4 @@ chat / embedding / rerank 三个角色各自拥有**独立的 Base URL 与 API K
 - 真实 API 下全文直读模式的引用纪律（估算与拼装为离线验证）。
 - 语言跟随不稳：英文问题偶用中文回答，待提示词调优验证。
 - 安装包未签名（SmartScreen 会警告）；图标为占位图（脚本生成）。
-- `.github/workflows/release.yml` 已在 `v0.2.0` 正式发布验证通过（Run `#53136754487`，`id=506442818`，含 Setup/Portable/latest.yml/blockmap），现已推送 `v0.3.0` 触发正式构建发布；`electron-updater` 在线自动更新仍待 Windows 安装版真机实测。
+- `.github/workflows/release.yml` 已在 `v0.2.0` 正式发布验证通过（Run `#53136754487`，`id=506442818`，含 Setup/Portable/latest.yml/blockmap），现已推送 `v0.3.1` 触发正式构建发布；`electron-updater` 在线自动更新仍待 Windows 安装版真机实测。
