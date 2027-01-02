@@ -8,7 +8,7 @@ Windows 本地极简 RAG 知识库（仅 txt/md），全栈 TypeScript + Electro
 
 见 `PROJECT.md` 硬性要求速记。阶段门禁：阶段 0 Spike + 30 题评测未达红线（细节召回 ≥85%、引用准确率 ≥90%、拒答 6/6），不进阶段二界面。
 
-## 当前进度（截至 2027-01-02）
+## 当前进度（截至 2027-01-03）
 
 - 已建项目骨架：`packages/core`（tokenizer / vector-math / encoding / types）、`apps/cli/scripts/spike` 三个 Spike 脚本、`eval` 评测集模板。
 - Spike 1/2 已在 Juno VM（Linux，Node v24.22.1）用合成样本跑通，结果在 `output/spike-results-2026-12-29.md`：FTS5 可用、GBK 解码正确、bigram 召回成立、2 万切片全量余弦约 28–42 ms。
@@ -40,6 +40,7 @@ Windows 本地极简 RAG 知识库（仅 txt/md），全栈 TypeScript + Electro
   - `packages/core/src/chat.ts`：全文直读改为前缀缓存友好布局（确定性排序 + 全文前置 + 固定确认 + 历史/问题后置），流式请求采集 `usage` 并展示缓存命中率；新增 `computeEffectiveFullReadBudget` 动态预算与超限自动降级分段精读；新增 `buildSegmentedReadMessages` 三层拼装。
   - `packages/core/src/chunker.ts` & `sections.ts` & `segmented.ts`：纯文本遇章节行自动断片；章节导览升级为通用三槽位紧凑格式（`核心：…｜实体：…｜推进：…`）整章批量并发生成；`buildBookMap` 修复 `24,000` 字符尾部硬截断，改为按比例收紧与相邻折叠确保首尾全覆盖；`planSegmentedRead` 叠加章节导览+别名匹配加权参与选段。
   - `packages/core/src/tools.ts` & `agent.ts` & 桌面端：对话顶栏新增「深度翻书」开关，内置翻书新增 `read_segment` 工具（外部 MCP 仍严格 4 工具）与动态工具字符预算；5 套离线测试与语法检查全部通过，已打 `v0.3.0` Tag 推送触发 GitHub Releases 自动构建。
+- 桌面端界面两轮优化已落地（2027-01-03）：重构 `apps/desktop/src/renderer/{index.html,styles.css,app.js}`——左栏瘦身（合并导入/拖拽区、图标化低频操作、来源紧凑卡片与可折叠摘要、侧边栏折叠记忆）、主区空态欢迎概览（摘要卡片 + 2×2 推荐提问网格 + 异常重扫提示）、语义化模式/异常徽标、居中限宽阅读流与一体化卡片式输入框（深度翻书芯片下移至输入栏）、设置弹窗拆分为「对话模型 / 检索与重排 / 代理与常规」三标签页，以及浅色（暖纸）/ 暗色（深炭）/ 跟随系统主题切换。6 项基线检查（语法检查 + 5 套测试）全部通过。
 - 尚未做：30 题正式评测、Windows 真机验证、在 Windows 上跑 npm run dist:win 出 NSIS/portable 并验证凭据管理器真机读写（Linux VM 交叉构建已实测失败：缺 wine 且只装了 linux 版 keyring .node，Windows 上 npm install 会装 win32 版，故必须在 Windows 构建）。pnpm 未在 VM 安装（desktop 用 npm）。
 
 - 文档体系已补齐（2026-12-30，Li 批准整套方案）：SPEC.md（单一事实源）、docs/architecture.md、CHANGELOG.md、LICENSE（MIT，版权人 Li）、docs/pitfalls.md（13 条踩坑）、ROADMAP.md；README 补文档导航。核对发现：`--serve` HTTP 入口尚未实现（PROJECT.md 形态描述与实现不一致），SPEC/ROADMAP 已如实标注为规划项，PROJECT.md 待修正或保留为目标形态说明。

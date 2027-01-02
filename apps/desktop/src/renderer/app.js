@@ -8,6 +8,172 @@ let streamingStageEl = null;
 let streamingReasoningBox = null;
 let streamingReasoningPre = null;
 let streamingCitations = new Map();
+let cachedFiles = [];
+let lastModePlan = null;
+
+function scrollChatToBottom() {
+  const scroller = $("chat-scroll") || $("messages");
+  if (scroller) scroller.scrollTop = scroller.scrollHeight;
+}
+
+function formatCharCount(n) {
+  const num = Number(n) || 0;
+  if (num >= 10000) return `${(num / 10000).toFixed(1)} 万字`;
+  return `${num.toLocaleString()} 字`;
+}
+
+function setScanStatus(text, isError = false) {
+  const el = $("scan-status");
+  if (!el) return;
+  const msg = String(text ?? "");
+  el.textContent = msg;
+  const looksError = isError || /^(警告|失败|扫描失败|导入失败|拖入导入失败|切换失败|创建失败|移除失败|删除对话失败)/.test(msg);
+  el.classList.toggle("is-error", Boolean(msg) && looksError);
+}
+
+function setModeBadge(mode, text, reason = "") {
+  const badge = $("mode-badge");
+  const warn = $("mode-warning");
+  if (badge) {
+    badge.className = `mode-pill mode-pill--${mode || "neutral"}`;
+    badge.textContent = text;
+  }
+  if (warn) {
+    if (reason) {
+      warn.textContent = `⚠ ${reason}`;
+      warn.title = reason;
+      warn.hidden = false;
+    } else {
+      warn.textContent = "";
+      warn.hidden = true;
+    }
+  }
+}
+
+function syncSourceCount() {
+  const chip = $("source-count");
+  if (!chip) return;
+  const total = cachedFiles.length;
+  const checked = getCheckedFileIds().length;
+  chip.textContent = total ? `${checked}/${total}` : "0";
+}
+
+function autoResizeQuestion() {
+  const q = $("question");
+  if (!q) return;
+  q.style.height = "auto";
+  q.style.height = `${Math.min(Math.max(q.scrollHeight, 44), 160)}px`;
+}
+
+function renderEmptyState() {
+  const emptyEl = $("empty-state");
+  const messagesEl = $("messages");
+  if (!emptyEl || !messagesEl) return;
+  if (messagesEl.children.length > 0) {
+    emptyEl.hidden = true;
+    return;
+  }
+  emptyEl.hidden = false;
+
+  const activeNb = cachedNotebooks.find((n) => n.active);
+  const nbName = activeNb?.name || "PlainotebookLM";
+  const checkedSet = new Set(getCheckedFileIds());
+  const checkedFiles = cachedFiles.filter((f) => checkedSet.has(f.id));
+  const totalChars = checkedFiles.reduce((sum, f) => sum + (Number(f.charCount) || 0), 0);
+
+  const subParts = [`${cachedFiles.length} 篇来源`];
+  if (cachedFiles.length > 0) {
+    subParts.push(`已勾选 ${checkedFiles.length} 篇`);
+    if (totalChars > 0) subParts.push(`共约 ${formatCharCount(totalChars)}`);
+  } else {
+    subParts.push("在左侧添加或拖拽 .txt / .md 文件开始阅读与提问");
+  }
+
+  const actions = [];
+  if (cachedFiles.length === 0) {
+    actions.push('<button type="button" class="welcome-action-btn" data-welcome-action="import">+ 添加来源文件</button>');
+  } else {
+    const secLabel = cachedSections.length > 0 ? `查看章节导览（${cachedSections.length}）` : "生成章节导览";
+    actions.push(`<button type="button" class="welcome-action-btn" data-welcome-action="sections">${escapeHtml(secLabel)}</button>`);
+    if (checkedFiles.some((f) => !f.summary)) {
+      actions.push('<button type="button" class="welcome-action-btn" data-welcome-action="insights">生成摘要与问题</button>');
+    }
+  }
+
+  const alertHtml = lastModePlan?.reason
+    ? `<div class="welcome-alert">
+        <span>⚠ ${escapeHtml(lastModePlan.reason)}（若原目录已移动或重命名，请点击重新扫描或检查笔记本目录）</span>
+        <button type="button" class="mini-btn" data-welcome-action="rescan">重新扫描</button>
+      </div>`
+    : "";
+
+  const summaries = checkedFiles.filter((f) => f.summary);
+  const summariesHtml = summaries.length
+    ? `<div class="welcome-summaries">${summaries.slice(0, 3).map((f) => `
+        <div class="welcome-summary-item">
+          ${summaries.length > 1 ? `<h3>${escapeHtml(f.relPath)}</h3>` : ""}
+          <p>${escapeHtml(f.summary)}</p>
+        </div>`).join("")}</div>`
+    : "";
+
+  const seenQ = new Set();
+  const questions = [];
+  for (const f of checkedFiles) {
+    for (const q of f.suggestedQuestions ?? []) {
+      const trimmed = String(q ?? "").trim();
+      if (trimmed && !seenQ.has(trimmed)) {
+        seenQ.add(trimmed);
+        questions.push(trimmed);
+      }
+      if (questions.length >= 6) break;
+    }
+    if (questions.length >= 6) break;
+  }
+
+  const suggestHtml = questions.length
+    ? `<div class="welcome-suggest-section">
+        <h3>推荐提问</h3>
+        <div class="welcome-suggest-grid">${questions.map((q) => `
+          <button type="button" class="welcome-suggest-card" data-q="${escapeHtml(q)}">
+            <span>${escapeHtml(q)}</span>
+            <span class="welcome-suggest-arrow" aria-hidden="true">→</span>
+          </button>`).join("")}</div>
+      </div>`
+    : "";
+
+  emptyEl.innerHTML = `
+    <div class="welcome-hero">
+      <div class="welcome-hero-top">
+        <div>
+          <h2 class="welcome-title">${escapeHtml(nbName)}</h2>
+          <p class="welcome-sub">${escapeHtml(subParts.join(" · "))}</p>
+        </div>
+        <div class="welcome-actions">${actions.join("")}</div>
+      </div>
+      ${alertHtml}
+      ${summariesHtml}
+    </div>
+    ${suggestHtml}
+  `;
+
+  emptyEl.querySelectorAll("[data-welcome-action]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const act = btn.dataset.welcomeAction;
+      if (act === "import") $("import-files")?.click();
+      else if (act === "sections") $("gen-sections")?.click();
+      else if (act === "insights") $("gen-insights")?.click();
+      else if (act === "rescan") $("rescan")?.click();
+    });
+  });
+
+  emptyEl.querySelectorAll(".welcome-suggest-card").forEach((card) => {
+    card.addEventListener("click", () => {
+      $("question").value = card.dataset.q;
+      autoResizeQuestion();
+      $("ask-form").requestSubmit();
+    });
+  });
+}
 
 function escapeHtml(text) {
   return String(text ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -104,11 +270,16 @@ const MODE_TAGS = {
 function syncAskButtonState() {
   const askBtn = $("ask-button");
   const questionEl = $("question");
+  const hintEl = $("composer-hint");
   if (currentRequestId) {
     askBtn.textContent = "停止";
     askBtn.classList.add("stop-btn");
     askBtn.type = "button";
     askBtn.disabled = false;
+    if (hintEl) {
+      hintEl.textContent = "正在生成回答，点击右侧可随时停止";
+      hintEl.classList.remove("is-warn");
+    }
     return;
   }
   askBtn.textContent = "提问";
@@ -118,21 +289,35 @@ function syncAskButtonState() {
   askBtn.disabled = count === 0;
   questionEl.placeholder = count === 0
     ? "请先在左侧勾选至少一个来源文件"
-    : "向选中的资料提问…（Enter 发送，Shift+Enter 换行）";
+    : "向选中的资料提问…";
+  if (hintEl) {
+    hintEl.textContent = count === 0
+      ? "请先在左侧勾选至少一个来源文件"
+      : "Enter 发送 · Shift+Enter 换行";
+    hintEl.classList.toggle("is-warn", count === 0);
+  }
 }
 
 async function refreshModeBadge() {
   const allowedFileIds = getCheckedFileIds();
+  syncSourceCount();
   syncAskButtonState();
   if (allowedFileIds.length === 0) {
-    $("mode-badge").textContent = "未勾选来源";
+    lastModePlan = { mode: "none", reason: "" };
+    setModeBadge("none", "未勾选来源", "");
+    renderEmptyState();
     return;
   }
   try {
     const plan = await window.kb.chatMode(allowedFileIds, isDeepMode());
-    $("mode-badge").textContent = "模式：" + modeLabel(plan.mode, plan.estimatedTokens, plan.threshold, allowedFileIds.length)
-      + (plan.reason ? `（${plan.reason}）` : "");
-  } catch { $("mode-badge").textContent = "模式：—"; }
+    lastModePlan = plan;
+    const text = "模式：" + modeLabel(plan.mode, plan.estimatedTokens, plan.threshold, allowedFileIds.length);
+    setModeBadge(plan.mode, text, plan.reason || "");
+  } catch {
+    lastModePlan = null;
+    setModeBadge("neutral", "模式：—", "");
+  }
+  renderEmptyState();
 }
 
 function appendMessageActions(el, question, answer, citations, citationsByNo) {
@@ -218,7 +403,10 @@ async function refreshHistorySelect() {
     }).join("");
   } catch { /* ignore */ }
   const delBtn = $("delete-chat");
-  if (delBtn) delBtn.disabled = !conversationId;
+  if (delBtn) {
+    delBtn.disabled = !conversationId;
+    delBtn.hidden = !conversationId;
+  }
 }
 
 let cachedNotebooks = [];
@@ -238,6 +426,7 @@ async function refreshNotebooks() {
     }
     const manageBtn = $("manage-notebook");
     if (manageBtn) manageBtn.disabled = cachedNotebooks.length === 0;
+    renderEmptyState();
   } catch { /* ignore */ }
 }
 
@@ -249,7 +438,8 @@ function renderConversation(conv) {
     if (msg.role === "user") lastQuestion = msg.content;
     appendMessage(msg.role, msg.content, msg.citations, msg.mode, lastQuestion);
   }
-  $("messages").scrollTop = $("messages").scrollHeight;
+  renderEmptyState();
+  scrollChatToBottom();
 }
 
 async function restoreConversation() {
@@ -260,17 +450,45 @@ async function restoreConversation() {
 
 async function refreshSources() {
   const files = await window.kb.listSources();
-  $("source-list").innerHTML = files.map((f) => `
-    <li><div class="source-row"><label><input type="checkbox" value="${f.id}" data-ai="${f.isAiNote ? "1" : "0"}" ${f.isAiNote ? "" : "checked"}>
-    ${escapeHtml(f.relPath)}</label><button type="button" class="remove-source" data-id="${f.id}" data-name="${escapeHtml(f.relPath)}" title="移除此来源">×</button></div>
-    <div class="meta">${f.charCount} 字符 · ${escapeHtml(f.encoding)}${f.isAiNote ? " · AI 笔记（默认不选）" : ""}</div>
-    ${f.summary ? `<div class="summary">${escapeHtml(f.summary)}</div>` : ""}
-    ${(f.suggestedQuestions ?? []).map((q) => `<button class="suggest" data-q="${escapeHtml(q)}">${escapeHtml(q)}</button>`).join("")}
-    </li>`).join("")
-    || '<li class="muted">暂无来源，可点击「+ 导入文件」或直接拖拽 .txt/.md 到此处。</li>';
+  cachedFiles = files;
+  $("source-list").innerHTML = files.map((f) => {
+    const checked = !f.isAiNote;
+    return `
+    <li class="source-item ${checked ? "is-checked" : ""}">
+      <div class="source-row">
+        <label>
+          <input type="checkbox" value="${f.id}" data-ai="${f.isAiNote ? "1" : "0"}" ${checked ? "checked" : ""}>
+          <span>${escapeHtml(f.relPath)}</span>
+        </label>
+        <button type="button" class="remove-source" data-id="${f.id}" data-name="${escapeHtml(f.relPath)}" title="移除此来源">×</button>
+      </div>
+      <div class="source-meta-row">
+        <span class="source-meta">${formatCharCount(f.charCount)} · ${escapeHtml(f.encoding)}${f.isAiNote ? '<span class="ai-badge">AI 笔记</span>' : ""}</span>
+        ${f.summary ? '<button type="button" class="source-summary-toggle" aria-expanded="false">摘要</button>' : ""}
+      </div>
+      ${f.summary ? `<div class="source-summary-drawer" hidden>${escapeHtml(f.summary)}</div>` : ""}
+    </li>`;
+  }).join("")
+    || '<li class="source-empty">暂无来源<br>点击上方区域或拖拽 .txt / .md 文件导入</li>';
+
   document.querySelectorAll("#source-list input[type=checkbox]").forEach((box) => {
-    box.addEventListener("change", refreshModeBadge);
+    box.addEventListener("change", () => {
+      box.closest(".source-item")?.classList.toggle("is-checked", box.checked);
+      refreshModeBadge();
+    });
   });
+
+  document.querySelectorAll(".source-summary-toggle").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const drawer = btn.closest(".source-item")?.querySelector(".source-summary-drawer");
+      if (!drawer) return;
+      const expanded = drawer.hidden;
+      drawer.hidden = !expanded;
+      btn.setAttribute("aria-expanded", String(expanded));
+      btn.textContent = expanded ? "收起" : "摘要";
+    });
+  });
+
   document.querySelectorAll(".remove-source").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const fileId = Number(btn.dataset.id);
@@ -279,23 +497,17 @@ async function refreshSources() {
       try {
         const res = await window.kb.removeSource(fileId);
         if (res.removed) {
-          $("scan-status").textContent = res.managedDeleted
+          setScanStatus(res.managedDeleted
             ? `已移除「${name}」及其导入副本。`
-            : `已从索引移除「${name}」（外部目录原文件保留）。`;
+            : `已从索引移除「${name}」（外部目录原文件保留）。`);
           await refreshSources();
           await refreshNotebooks();
         }
-      } catch (err) { $("scan-status").textContent = `移除失败：${err.message ?? err}`; }
+      } catch (err) { setScanStatus(`移除失败：${err.message ?? err}`, true); }
     });
   });
-  await refreshModeBadge();
   await refreshSectionButton();
-  document.querySelectorAll(".suggest").forEach((chip) => {
-    chip.addEventListener("click", () => {
-      $("question").value = chip.dataset.q;
-      $("ask-form").requestSubmit();
-    });
-  });
+  await refreshModeBadge();
 }
 
 async function refreshConfig() {
@@ -303,7 +515,7 @@ async function refreshConfig() {
   const displayPath = config.notebookPath || "尚未选择目录";
   $("notebook-path").textContent = displayPath;
   $("notebook-path").title = displayPath;
-  if (!config.fts5) $("scan-status").textContent = "警告：当前 Electron 的 SQLite 未编译 FTS5。";
+  if (!config.fts5) setScanStatus("警告：当前 Electron 的 SQLite 未编译 FTS5。", true);
   return config;
 }
 
@@ -316,22 +528,24 @@ window.kb.onScanProgress((p) => {
   if (!scanStartedAt) scanStartedAt = Date.now();
   const secs = Math.round((Date.now() - scanStartedAt) / 1000);
   const file = p.currentFile ? `：${p.currentFile}` : "";
-  $("scan-status").textContent =
-    `${PHASE_LABEL[p.phase] ?? p.phase} ${p.doneFiles}/${p.totalFiles} 个文件，已嵌入 ${p.embeddedChunks} 片（已用 ${secs} 秒）${file}`;
+  setScanStatus(
+    `${PHASE_LABEL[p.phase] ?? p.phase} ${p.doneFiles}/${p.totalFiles} 个文件，已嵌入 ${p.embeddedChunks} 片（已用 ${secs} 秒）${file}`,
+  );
   if (p.phase === "done") scanStartedAt = 0;
 });
 window.kb.onScanError((message) => {
   scanStartedAt = 0;
-  $("scan-status").textContent = `扫描失败：${message}`;
+  setScanStatus(`扫描失败：${message}`, true);
 });
 function beginScan() {
   scanStartedAt = Date.now();
-  $("scan-status").textContent = "正在扫描目录…";
+  setScanStatus("正在扫描目录…");
 }
 function reportScan(scan) {
   scanStartedAt = 0;
-  $("scan-status").textContent =
-    `已索引 ${scan.indexed.length} 个文件，未变 ${scan.unchanged.length}，跳过 ${scan.skipped.length}，嵌入 ${scan.embeddedChunks} 片。`;
+  setScanStatus(
+    `已索引 ${scan.indexed.length} 个文件，未变 ${scan.unchanged.length}，跳过 ${scan.skipped.length}，嵌入 ${scan.embeddedChunks} 片。`,
+  );
 }
 
 async function switchNotebookView() {
@@ -348,7 +562,7 @@ function reportImportResult(res) {
   if (res.imported?.length) parts.push(`已导入 ${res.imported.length} 个文件`);
   if (res.skipped?.length) parts.push(`跳过 ${res.skipped.length} 个非 .txt/.md 文件`);
   if (res.scan) parts.push(`嵌入 ${res.scan.embeddedChunks} 片`);
-  $("scan-status").textContent = parts.length ? `${parts.join("，")}。` : "未导入任何文件。";
+  setScanStatus(parts.length ? `${parts.join("，")}。` : "未导入任何文件。");
 }
 
 $("notebook-select").addEventListener("change", async () => {
@@ -361,9 +575,9 @@ $("notebook-select").addEventListener("change", async () => {
       syncAskButtonState();
     }
     await window.kb.switchNotebook(id);
-    $("scan-status").textContent = "";
+    setScanStatus("");
     await switchNotebookView();
-  } catch (err) { $("scan-status").textContent = `切换失败：${err.message ?? err}`; }
+  } catch (err) { setScanStatus(`切换失败：${err.message ?? err}`, true); }
 });
 
 const newNbDialog = $("new-notebook-dialog");
@@ -382,11 +596,11 @@ $("create-notebook-submit").addEventListener("click", async (event) => {
   if (mode === "folder") beginScan();
   try {
     const created = await window.kb.createNotebook({ name, mode });
-    if (!created) { scanStartedAt = 0; $("scan-status").textContent = ""; return; }
+    if (!created) { scanStartedAt = 0; setScanStatus(""); return; }
     if (created.scan) reportScan(created.scan);
-    else $("scan-status").textContent = `已创建笔记本「${created.name}」，可拖拽或点击导入文件。`;
+    else setScanStatus(`已创建笔记本「${created.name}」，可拖拽或点击导入文件。`);
     await switchNotebookView();
-  } catch (err) { scanStartedAt = 0; $("scan-status").textContent = `创建失败：${err.message ?? err}`; }
+  } catch (err) { scanStartedAt = 0; setScanStatus(`创建失败：${err.message ?? err}`, true); }
 });
 
 const manageNbDialog = $("manage-notebook-dialog");
@@ -412,7 +626,7 @@ $("rename-notebook-submit").addEventListener("click", async (event) => {
     await window.kb.renameNotebook(active.id, newName);
     manageNbDialog.close();
     await refreshNotebooks();
-    $("scan-status").textContent = `已重命名为「${newName}」。`;
+    setScanStatus(`已重命名为「${newName}」。`);
   } catch (err) { $("manage-notebook-note").textContent = `重命名失败：${err.message ?? err}`; }
 });
 $("delete-notebook-btn").addEventListener("click", async () => {
@@ -423,7 +637,7 @@ $("delete-notebook-btn").addEventListener("click", async () => {
   try {
     await window.kb.deleteNotebook(active.id, removeFiles);
     manageNbDialog.close();
-    $("scan-status").textContent = `已删除笔记本「${active.name}」。`;
+    setScanStatus(`已删除笔记本「${active.name}」。`);
     await switchNotebookView();
   } catch (err) { $("manage-notebook-note").textContent = `删除失败：${err.message ?? err}`; }
 });
@@ -436,7 +650,7 @@ $("import-files").addEventListener("click", async () => {
     await refreshConfig();
     await refreshNotebooks();
     await refreshSources();
-  } catch (err) { scanStartedAt = 0; $("scan-status").textContent = `导入失败：${err.message ?? err}`; }
+  } catch (err) { scanStartedAt = 0; setScanStatus(`导入失败：${err.message ?? err}`, true); }
 });
 
 const sourcesPane = $("sources-pane");
@@ -468,7 +682,7 @@ sourcesPane.addEventListener("drop", async (e) => {
     await refreshConfig();
     await refreshNotebooks();
     await refreshSources();
-  } catch (err) { scanStartedAt = 0; $("scan-status").textContent = `拖入导入失败：${err.message ?? err}`; }
+  } catch (err) { scanStartedAt = 0; setScanStatus(`拖入导入失败：${err.message ?? err}`, true); }
 });
 
 $("delete-chat").addEventListener("click", async () => {
@@ -483,7 +697,7 @@ $("delete-chat").addEventListener("click", async () => {
     await window.kb.deleteConversation(conversationId);
     conversationId = null;
     await restoreConversation();
-  } catch (err) { $("scan-status").textContent = `删除对话失败：${err.message ?? err}`; }
+  } catch (err) { setScanStatus(`删除对话失败：${err.message ?? err}`, true); }
 });
 
 $("rescan").addEventListener("click", async () => {
@@ -491,17 +705,17 @@ $("rescan").addEventListener("click", async () => {
   try {
     reportScan(await window.kb.scan());
     await refreshSources();
-  } catch (err) { scanStartedAt = 0; $("scan-status").textContent = `失败：${err.message ?? err}`; }
+  } catch (err) { scanStartedAt = 0; setScanStatus(`失败：${err.message ?? err}`, true); }
 });
 
 $("gen-insights").addEventListener("click", async () => {
   $("gen-insights").disabled = true;
-  $("scan-status").textContent = "正在生成摘要与建议问题…";
+  setScanStatus("正在生成摘要与建议问题…");
   try {
     const { generated } = await window.kb.generateInsights();
-    $("scan-status").textContent = generated ? `已为 ${generated} 个来源生成摘要。` : "所有来源已有摘要。";
+    setScanStatus(generated ? `已为 ${generated} 个来源生成摘要。` : "所有来源已有摘要。");
     await refreshSources();
-  } catch (err) { $("scan-status").textContent = String(err.message ?? err); }
+  } catch (err) { setScanStatus(String(err.message ?? err), true); }
   $("gen-insights").disabled = false;
 });
 
@@ -518,6 +732,7 @@ async function refreshSectionButton() {
     cachedSections = [];
     btn.textContent = "生成章节导览";
   }
+  renderEmptyState();
 }
 
 function renderSectionsDialog(list) {
@@ -558,7 +773,7 @@ const sectionsDialog = $("sections-dialog");
 
 window.kb.onSectionsProgress?.((p) => {
   const text = `正在生成章节导览 ${p.doneSections}/${p.totalSections} 节：${p.currentFile}`;
-  $("scan-status").textContent = text;
+  setScanStatus(text);
   if (sectionsDialog.open) $("sections-dialog-status").textContent = text;
 });
 
@@ -567,14 +782,14 @@ async function runGenerateSections(force = false) {
   $("regenerate-sections-btn").disabled = true;
   $("save-sections-btn").disabled = true;
   const startMsg = force ? "正在重新生成全部章节导览…" : "正在规划并生成章节导览…";
-  $("scan-status").textContent = startMsg;
+  setScanStatus(startMsg);
   if (sectionsDialog.open) $("sections-dialog-status").textContent = startMsg;
   try {
     const res = await window.kb.generateSections({ force });
     const doneMsg = res.generatedSections
       ? `已为 ${res.generatedFiles} 个文件生成 ${res.generatedSections} 节导览（跳过 ${res.skippedFiles} 个）。`
       : "所有来源已有章节导览（或无可用来源）。";
-    $("scan-status").textContent = doneMsg;
+    setScanStatus(doneMsg);
     await refreshSectionButton();
     if (sectionsDialog.open) {
       renderSectionsDialog(cachedSections);
@@ -582,7 +797,7 @@ async function runGenerateSections(force = false) {
     }
   } catch (err) {
     const errMsg = String(err.message ?? err);
-    $("scan-status").textContent = errMsg;
+    setScanStatus(errMsg, true);
     if (sectionsDialog.open) $("sections-dialog-status").textContent = `生成失败：${errMsg}`;
   } finally {
     $("gen-sections").disabled = false;
@@ -643,6 +858,7 @@ document.addEventListener("keydown", (event) => {
 $("select-non-ai").addEventListener("click", () => {
   document.querySelectorAll("#source-list input[type=checkbox]").forEach((box) => {
     box.checked = box.dataset.ai !== "1";
+    box.closest(".source-item")?.classList.toggle("is-checked", box.checked);
   });
   refreshModeBadge();
 });
@@ -650,6 +866,7 @@ $("select-non-ai").addEventListener("click", () => {
 $("clear-sources").addEventListener("click", () => {
   document.querySelectorAll("#source-list input[type=checkbox]").forEach((box) => {
     box.checked = false;
+    box.closest(".source-item")?.classList.remove("is-checked");
   });
   refreshModeBadge();
 });
@@ -716,6 +933,74 @@ function syncProxyUrlRow() {
 }
 
 $("proxy-mode")?.addEventListener("change", syncProxyUrlRow);
+
+const THEME_STORAGE_KEY = "plainotebooklm.theme";
+const darkMediaQuery = window.matchMedia?.("(prefers-color-scheme: dark)");
+
+function getThemePreference() {
+  try {
+    const saved = localStorage.getItem(THEME_STORAGE_KEY);
+    if (saved === "light" || saved === "dark" || saved === "system") return saved;
+  } catch { /* ignore */ }
+  return "system";
+}
+
+function resolveEffectiveTheme(pref) {
+  if (pref === "dark" || pref === "light") return pref;
+  return darkMediaQuery?.matches ? "dark" : "light";
+}
+
+function applyTheme(pref) {
+  const effective = resolveEffectiveTheme(pref);
+  document.documentElement.dataset.theme = effective;
+  const toggleBtn = $("theme-toggle");
+  if (toggleBtn) {
+    toggleBtn.title = effective === "dark"
+      ? "当前暗色主题（点击切换为浅色）"
+      : "当前浅色主题（点击切换为暗色）";
+  }
+  const select = $("theme-preference");
+  if (select && select.value !== pref) select.value = pref;
+}
+
+function setThemePreference(pref) {
+  const normalized = pref === "light" || pref === "dark" ? pref : "system";
+  try { localStorage.setItem(THEME_STORAGE_KEY, normalized); } catch { /* ignore */ }
+  applyTheme(normalized);
+}
+
+applyTheme(getThemePreference());
+darkMediaQuery?.addEventListener?.("change", () => {
+  if (getThemePreference() === "system") applyTheme("system");
+});
+
+$("theme-toggle")?.addEventListener("click", () => {
+  const current = resolveEffectiveTheme(getThemePreference());
+  setThemePreference(current === "dark" ? "light" : "dark");
+});
+
+$("theme-preference")?.addEventListener("change", (event) => {
+  setThemePreference(event.target.value);
+});
+
+function activateSettingsTab(tabName) {
+  const tabs = Array.from(document.querySelectorAll("[data-settings-tab]"));
+  const panels = Array.from(document.querySelectorAll("[data-settings-panel]"));
+  for (const tab of tabs) {
+    const active = tab.dataset.settingsTab === tabName;
+    tab.classList.toggle("is-active", active);
+    tab.setAttribute("aria-selected", String(active));
+  }
+  for (const panel of panels) {
+    panel.hidden = panel.dataset.settingsPanel !== tabName;
+  }
+  const body = document.querySelector("#settings-dialog .settings-body");
+  if (body) body.scrollTop = 0;
+}
+
+document.querySelectorAll("[data-settings-tab]").forEach((tab) => {
+  tab.addEventListener("click", () => activateSettingsTab(tab.dataset.settingsTab));
+});
 
 const dialog = $("settings-dialog");
 let lastOpenedConfig = null;
@@ -865,6 +1150,8 @@ $("open-settings").addEventListener("click", async () => {
   form.proxyMode.value = config.proxyMode ?? "system";
   form.proxyUrl.value = config.proxyUrl ?? "";
   syncProxyUrlRow();
+  if (form.themePreference) form.themePreference.value = getThemePreference();
+  activateSettingsTab("chat");
   form.apiKey.value = "";
   form.embedApiKey.value = "";
   form.rerankApiKey.value = "";
@@ -945,14 +1232,14 @@ $("save-settings").addEventListener("click", async (event) => {
   dialog.close();
   if (!needsScan) {
     await refreshModeBadge();
-    $("scan-status").textContent = "设置已保存（无需重新扫描）";
+    setScanStatus("设置已保存（无需重新扫描）");
     return;
   }
   beginScan();
   try {
     reportScan(await window.kb.scan());
     await refreshSources();
-  } catch (err) { $("scan-status").textContent = String(err.message ?? err); }
+  } catch (err) { setScanStatus(String(err.message ?? err), true); }
 });
 
 window.kb.onChatReasoning((payload) => {
@@ -960,7 +1247,7 @@ window.kb.onChatReasoning((payload) => {
   if (streamingStageEl && !streamingBodyEl?.dataset.raw) streamingStageEl.textContent = "思考中…";
   streamingReasoningBox.hidden = false;
   streamingReasoningPre.textContent += payload.token ?? "";
-  $("messages").scrollTop = $("messages").scrollHeight;
+  scrollChatToBottom();
 });
 
 window.kb.onToken((payload) => {
@@ -968,7 +1255,7 @@ window.kb.onToken((payload) => {
   if (streamingStageEl) streamingStageEl.textContent = "生成中…";
   streamingBodyEl.dataset.raw += payload.token ?? "";
   renderAnswer(streamingBodyEl, streamingBodyEl.dataset.raw, streamingCitations);
-  $("messages").scrollTop = $("messages").scrollHeight;
+  scrollChatToBottom();
 });
 
 $("ask-button").addEventListener("click", () => {
@@ -995,6 +1282,7 @@ $("ask-form").addEventListener("submit", async (event) => {
   userEl.className = "msg user";
   userEl.textContent = question;
   $("messages").appendChild(userEl);
+  renderEmptyState();
 
   const answerEl = document.createElement("div");
   answerEl.className = "msg assistant";
@@ -1059,13 +1347,14 @@ $("ask-form").addEventListener("submit", async (event) => {
     if (!step || requestId !== currentRequestId) return;
     if (stageEl.isConnected) stageEl.textContent = "翻书中…";
     addStep(step);
-    $("messages").scrollTop = $("messages").scrollHeight;
+    scrollChatToBottom();
   });
 
   try {
     const result = await window.kb.ask(question, allowedFileIds, conversationId, requestId, isDeepMode());
     if (requestId !== currentRequestId) return;
     $("question").value = "";
+    autoResizeQuestion();
     conversationId = result.conversationId;
     streamingCitations = new Map(result.citations.map((c) => [c.displayNo, c]));
     if (Array.isArray(result.steps) && result.steps.length && !stepsBox) {
@@ -1086,7 +1375,7 @@ $("ask-form").addEventListener("submit", async (event) => {
     renderAnswer(bodyEl, result.answer, streamingCitations);
     const citedOnly = result.citations.filter((c) => (result.citedNumbers ?? []).includes(c.displayNo));
     appendMessageActions(answerEl, question, result.answer, citedOnly, streamingCitations);
-    $("mode-badge").textContent = "模式：" + tag.textContent + (result.reason ? `（${result.reason}）` : "");
+    setModeBadge(result.mode, "模式：" + tag.textContent, result.reason || "");
     await refreshHistorySelect();
   } catch (err) {
     if (requestId !== currentRequestId) return;
@@ -1113,9 +1402,11 @@ $("ask-form").addEventListener("submit", async (event) => {
       streamingReasoningPre = null;
       syncAskButtonState();
     }
-    $("messages").scrollTop = $("messages").scrollHeight;
+    scrollChatToBottom();
   }
 });
+
+$("question").addEventListener("input", autoResizeQuestion);
 
 $("question").addEventListener("keydown", (event) => {
   if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
@@ -1123,6 +1414,19 @@ $("question").addEventListener("keydown", (event) => {
     $("ask-form").requestSubmit();
   }
 });
+
+function setSidebarCollapsed(collapsed) {
+  document.body.classList.toggle("sidebar-collapsed", collapsed);
+  try { localStorage.setItem("plainotebooklm.sidebarCollapsed", collapsed ? "1" : "0"); } catch { /* ignore */ }
+}
+
+$("toggle-sidebar")?.addEventListener("click", () => setSidebarCollapsed(true));
+$("expand-sidebar")?.addEventListener("click", () => setSidebarCollapsed(false));
+try {
+  if (localStorage.getItem("plainotebooklm.sidebarCollapsed") === "1") {
+    document.body.classList.add("sidebar-collapsed");
+  }
+} catch { /* ignore */ }
 
 $("new-chat").addEventListener("click", async () => {
   if (currentRequestId) {
@@ -1133,6 +1437,7 @@ $("new-chat").addEventListener("click", async () => {
   const conv = await window.kb.newConversation();
   conversationId = conv.id;
   $("messages").innerHTML = "";
+  renderEmptyState();
   await refreshHistorySelect();
 });
 
